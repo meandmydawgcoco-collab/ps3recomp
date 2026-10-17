@@ -70,6 +70,9 @@ void     ps3_load_prx_modules(void) {}
 #include <string.h>
 #include <stdlib.h>
 #include <signal.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1090,7 +1093,36 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 }
 #endif
 
+#ifdef __APPLE__
+/* AppKit/Metal must own the main thread: the backend creates its window and
+ * pumps events with dispatch_sync onto the main queue, which deadlocks if the
+ * main thread is busy running guest code. So the guest gets its own thread
+ * (with a deep stack -- every guest call is a host call) and the main thread
+ * runs a CFRunLoop, which services the main dispatch queue on this thread
+ * (dispatch_main() would retire it and hand the queue to a worker). */
+#include <pthread.h>
+#include <CoreFoundation/CoreFoundation.h>
+static int guest_main(int argc, char** argv);
+struct GuestArgs { int argc; char** argv; };
+static void* guest_thread(void* p)
+{
+    GuestArgs* a = (GuestArgs*)p;
+    exit(guest_main(a->argc, a->argv));
+}
 int main(int argc, char** argv)
+{
+    static GuestArgs args = { argc, argv };
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)512 << 20);
+    pthread_t t;
+    if (pthread_create(&t, &attr, guest_thread, &args) != 0) return 1;
+    for (;;) CFRunLoopRun();
+}
+static int guest_main(int argc, char** argv)
+#else
+int main(int argc, char** argv)
+#endif
 {
     /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
     const char* elf = NULL;
@@ -1146,8 +1178,16 @@ int main(int argc, char** argv)
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
 #else
-    vm_base = (uint8_t*)calloc(1, 0xE0000000u);
-    ppu_vm_size = 0xE0000000u;
+    /* The full 32-bit guest space plus the top-edge guard, demand-zero. A
+     * 3.5 GB calloc left 0xE0000000+ (RSX reports at 0xFEEDxxxx, among others)
+     * pointing past the allocation into live host memory, which the guest then
+     * silently corrupted. */
+    {
+        void* m = mmap(NULL, VM_SIZE, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        vm_base = (m == MAP_FAILED) ? nullptr : (uint8_t*)m;
+    }
+    ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
 #endif
     if (!vm_base) { printf("vm alloc failed\n"); return 1; }
 
