@@ -1433,7 +1433,12 @@ static void nv3089_blit(void)
        * where a minified surface should be, and the shell that samples the
        * pyramid draws untextured. NV309E_BLIT=0 disables. */
       if (en < 0) { const char* e = getenv("NV309E_BLIT"); en = e ? atoi(e) : 1; }
-      if (en && f == 3 && s_nv309e.active && s_nv309e.offset &&
+      /* The blit's own 0x0198 says which destination it means: the swizzled
+       * surface (0x31337A73) or the linear one (0x313371C3). NV309E state stays
+       * set after its last use, so without asking, a later linear copy of the
+       * same size was swizzled over whatever that old offset points at. */
+      if (en && f == 3 && s_nv3089.dst_surf != 0x313371C3u &&
+          s_nv309e.active && s_nv309e.offset &&
           (1u << l2w) == out_w && (1u << l2h) == out_h) {
         int sl = (s_nv3089.src_dma != 0xFEED0001u);
         u32 src2 = cellGcmResolveLocated(sl, s_nv3089.in_off);
