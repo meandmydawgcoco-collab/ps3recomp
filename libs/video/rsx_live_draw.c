@@ -163,7 +163,9 @@ extern volatile unsigned long long g_yz_auto_start_tick;
 /* Top-left windows of a surface for smaller textures that alias it (see surface_window). */
 #define LD_SWIN_PER       2
 #define SRV_SURF_WIN_BASE (SRV_FEEDBACK_BASE + MAX_SURFACES)
-#define SRV_CPU_HEAP_SLOTS (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)
+/* Per texture unit: a Z24S8 zeta read as A8R8G8B8, with that unit's remap. */
+#define SRV_ZARGB_BASE   (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)
+#define SRV_CPU_HEAP_SLOTS (SRV_ZARGB_BASE + 16)
 #define SRV_TABLE_SIZE   16
 #define SRV_RING_TABLES  4096
 
@@ -240,6 +242,10 @@ typedef struct {
     u32 w, h;
     u32 snapshot_w, snapshot_h;
     D3D12_RESOURCE_STATES snapshot_state;
+    ID3D12Resource* argb;  /* the snapshot as a Z24S8 surface's A8R8G8B8 bytes */
+    D3D12_RESOURCE_STATES argb_state;
+    int argb_valid;        /* argb holds what the snapshot holds */
+    u32 zfmt;              /* SURFACE_FORMAT depth field of the last write */
     int cleared;
     int had_write;
     int snapshot_valid;
@@ -354,6 +360,7 @@ typedef struct {
     ID3D12RootSignature*       downsample_rootsig;
     ID3D12PipelineState*       downsample_pso[4];
     DXGI_FORMAT                downsample_fmt[4];
+    ID3D12PipelineState*       depth_argb_pso;
     psocache_t                 psos[MAX_PSOS];
     u32                        n_psos;
     shader_blob_cache_t        vs_blobs;
@@ -3786,6 +3793,8 @@ static void zdepth_grow_snapshot(u32 i, u32 rt_w, u32 rt_h)
             z->location, z->offset, z->snapshot_w, z->snapshot_h, nw, nh);
     /* The open command list may still read the old one. */
     retire_texture(z->snapshot);
+    if (z->argb) { retire_texture(z->argb); z->argb = NULL; }
+    z->argb_valid = 0;
     z->snapshot = snap;
     z->snapshot_w = nw;
     z->snapshot_h = nh;
@@ -3846,6 +3855,10 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
             retire_texture(old->snapshot);
             old->snapshot = NULL;
         }
+        if (old->argb) {
+            retire_texture(old->argb);
+            old->argb = NULL;
+        }
     }
 
     D3D12_HEAP_PROPERTIES hp = {0};
@@ -3882,6 +3895,7 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     z->h = want_h;
     z->had_write = 0;
     z->snapshot_valid = 0;
+    z->argb_valid = 0;
     z->snapshot_w = rt_w ? rt_w : want_w;
     z->snapshot_h = rt_h ? rt_h : want_h;
     if (z->snapshot_w > want_w) z->snapshot_w = want_w;
@@ -4018,8 +4032,123 @@ static int zdepth_snapshot(u32 slot)
     g.list->lpVtbl->ResourceBarrier(g.list, 2, done);
     z->snapshot_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     z->snapshot_valid = 1;
+    z->argb_valid = 0;
     z->had_write = 0;
     return 1;
+}
+
+/* A Z24S8 zeta read as A8R8G8B8 is how a deferred renderer gets at the full
+ * 24 bits: the texel's bytes are d>>16, d>>8, d, stencil, presented as A, R, G
+ * and B. The guest's copy of those bytes was never written (the depth is a
+ * host resource), so encode them from the snapshot. The stencil isn't in the
+ * snapshot and reads 0. Writes unit's view of it, which carries the texture's
+ * component remap, and returns that descriptor's slot; 0 when it can't. */
+static u32 zdepth_argb_srv(u32 index, u32 unit, u32 remap)
+{
+    zdepth_t* z = &g.zdepths[index];
+    if (!g.depth_argb_pso || !zdepth_snapshot(1 + index)) return 0;
+    if (!z->argb) {
+        D3D12_HEAP_PROPERTIES hp = {0};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd = {0};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = z->snapshot_w;
+        rd.Height = z->snapshot_h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const HRESULT hr = g.dev->lpVtbl->CreateCommittedResource(
+            g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+            &IID_ID3D12Resource, (void**)&z->argb);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[zetatrack] depth-as-colour create failed "
+                            "%u:0x%X %ux%u hr=0x%08lX; guest fallback\n",
+                    z->location, z->offset, z->snapshot_w, z->snapshot_h,
+                    (unsigned long)hr);
+            z->argb = NULL;
+            return 0;
+        }
+        z->argb_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        z->argb_valid = 0;
+    }
+
+    if (!z->argb_valid) {
+        if (g.srv_ring_used >= SRV_RING_TABLES) return 0;
+        const u32 base = g.srv_ring_used++ * SRV_TABLE_SIZE;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, &cpu);
+        g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &gpu);
+        cpu.ptr += (size_t)base * g.srv_step;
+        gpu.ptr += (u64)base * g.srv_step;
+        g.dev->lpVtbl->CopyDescriptorsSimple(
+            g.dev, 1, cpu, srv_cpu(SRV_ZDEPTH_BASE + index),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        cpu.ptr += g.srv_step;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+        ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, z->argb, NULL, &ud, cpu);
+
+        D3D12_RESOURCE_BARRIER bars[2] = {0};
+        for (u32 i = 0; i < 2; i++) {
+            bars[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bars[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        }
+        bars[0].Transition.pResource = z->snapshot;
+        bars[0].Transition.StateBefore = z->snapshot_state;
+        bars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        bars[1].Transition.pResource = z->argb;
+        bars[1].Transition.StateBefore = z->argb_state;
+        bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        g.list->lpVtbl->ResourceBarrier(
+            g.list, z->argb_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ? 1 : 2, bars);
+
+        ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+        g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
+        g.list->lpVtbl->SetPipelineState(g.list, g.depth_argb_pso);
+        g.list->lpVtbl->SetComputeRootSignature(g.list, g.depth_snapshot_rootsig);
+        g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 0, gpu);
+        gpu.ptr += g.srv_step;
+        g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 1, gpu);
+        g.list->lpVtbl->Dispatch(g.list, (z->snapshot_w + 7u) / 8u,
+                                 (z->snapshot_h + 7u) / 8u, 1);
+
+        bars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        bars[0].Transition.StateAfter = z->snapshot_state;
+        bars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        g.list->lpVtbl->ResourceBarrier(g.list, 2, bars);
+        z->argb_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        z->argb_valid = 1;
+    }
+
+    /* remap sources count A,R,G,B; the resource holds R,G,B,A */
+    static const u32 component[4] = {
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,
+    };
+    u32 map[4];   /* A, R, G, B */
+    for (u32 c = 0; c < 4; c++) {
+        const u32 op = (remap >> (8 + c * 2)) & 3;
+        map[c] = op == 0 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0
+               : op == 1 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+                         : component[(remap >> (c * 2)) & 3];
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Shader4ComponentMapping =
+        D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(map[1], map[2], map[3], map[0]);
+    sd.Texture2D.MipLevels = 1;
+    g.dev->lpVtbl->CreateShaderResourceView(
+        g.dev, z->argb, &sd, srv_cpu(SRV_ZARGB_BASE + unit));
+    return SRV_ZARGB_BASE + unit;
 }
 
 /* ---------------------------------------------------------------------------
@@ -7774,7 +7903,25 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                         }
                         break;
                     }
-            if (sampled_depth >= 0) {
+            /* The same zeta read as A8R8G8B8. Colour textures are far more
+             * common than this, so an address match isn't enough: it has to
+             * be a Z24S8 one and the texture exactly its size. */
+            u32 depth_argb = 0;
+            if (texture_base_fmt == TEX_FMT_A8R8G8B8 && !t.cubemap)
+                for (u32 i = 0; i < g.n_zdepths; i++) {
+                    const zdepth_t* z = &g.zdepths[i];
+                    if (z->location != t.location || z->offset != t.offset)
+                        continue;
+                    if (z->zfmt == 2u && z->snapshot_w == t.width &&
+                        z->snapshot_h == t.height &&
+                        (current_zslot != 1 + i || self_zeta_read))
+                        depth_argb = zdepth_argb_srv(i, u, t.remap & 0xFFFFu);
+                    break;
+                }
+            if (depth_argb) {
+                slots[u] = depth_argb;
+                g_ld_zdepth_srv_binds++;
+            } else if (sampled_depth >= 0) {
                 slots[u] = SRV_ZDEPTH_BASE + sampled_depth;
                 g_ld_zdepth_srv_binds++;
                 int seen = 0;
@@ -8013,8 +8160,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         /* A write-enable bit alone does not prove that this draw produced a
          * usable depth map.  With depth testing disabled RSX does not execute
          * the depth pass represented by this tracked zeta. */
-        if (depth_state.depth_test && depth_state.depth_write)
+        if (depth_state.depth_test && depth_state.depth_write) {
             z->had_write = 1;
+            z->zfmt = sf.depth_format;
+        }
     }
     g_ld_stats.groups_executed++;
 #if defined(YZ_PERF_PROFILE)
@@ -8350,7 +8499,41 @@ static int make_depth_snapshot_pipeline(void)
         g.dev, &pipeline, &IID_ID3D12PipelineState,
         (void**)&g.depth_snapshot_pso);
     shader->lpVtbl->Release(shader);
-    return SUCCEEDED(hr) ? 0 : -1;
+    if (FAILED(hr)) return -1;
+
+    /* The same bindings, from the snapshot to a Z24S8 surface's bytes. Only
+     * some titles read depth that way: without it they get guest memory. */
+    static const char argb_source[] =
+        "Texture2D<float> depth_source : register(t0);\n"
+        "RWTexture2D<unorm float4> bytes : register(u0);\n"
+        "[numthreads(8, 8, 1)]\n"
+        "void main(uint3 id : SV_DispatchThreadID) {\n"
+        "    uint width, height;\n"
+        "    bytes.GetDimensions(width, height);\n"
+        "    if (id.x >= width || id.y >= height) return;\n"
+        "    float d = saturate(depth_source.Load(int3(id.xy, 0)));\n"
+        "    uint v = min((uint)round(d * 16777215.0), 16777215u);\n"
+        "    bytes[id.xy] = float4((v >> 8) & 255u, v & 255u, 0, v >> 16) / 255.0;\n"
+        "}\n";
+    errors = NULL;
+    hr = D3DCompile(argb_source, sizeof(argb_source) - 1u, "depth_argb_compute",
+                    NULL, NULL, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                    0, &shader, &errors);
+    if (SUCCEEDED(hr)) {
+        pipeline.CS.pShaderBytecode = shader->lpVtbl->GetBufferPointer(shader);
+        pipeline.CS.BytecodeLength = shader->lpVtbl->GetBufferSize(shader);
+        hr = g.dev->lpVtbl->CreateComputePipelineState(
+            g.dev, &pipeline, &IID_ID3D12PipelineState, (void**)&g.depth_argb_pso);
+        shader->lpVtbl->Release(shader);
+    }
+    if (FAILED(hr)) {
+        g.depth_argb_pso = NULL;
+        fprintf(stderr, "[zetatrack] depth-as-colour shader failed hr=0x%08lX: %s\n",
+                (unsigned long)hr,
+                errors ? (const char*)errors->lpVtbl->GetBufferPointer(errors) : "");
+    }
+    if (errors) errors->lpVtbl->Release(errors);
+    return 0;
 }
 
 int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
@@ -10651,6 +10834,8 @@ void rsx_live_draw_shutdown(void)
         if (g.zdepths[i].snapshot)
             g.zdepths[i].snapshot->lpVtbl->Release(
                 g.zdepths[i].snapshot);
+        if (g.zdepths[i].argb)
+            g.zdepths[i].argb->lpVtbl->Release(g.zdepths[i].argb);
     }
     if (g.movie_upload) g.movie_upload->lpVtbl->Release(g.movie_upload);
     if (g.movie_overlay_readback) g.movie_overlay_readback->lpVtbl->Release(g.movie_overlay_readback);
@@ -10665,6 +10850,8 @@ void rsx_live_draw_shutdown(void)
         if (g.downsample_pso[i]) g.downsample_pso[i]->lpVtbl->Release(g.downsample_pso[i]);
     if (g.downsample_rootsig)
         g.downsample_rootsig->lpVtbl->Release(g.downsample_rootsig);
+    if (g.depth_argb_pso)
+        g.depth_argb_pso->lpVtbl->Release(g.depth_argb_pso);
     if (g.depth_snapshot_rootsig)
         g.depth_snapshot_rootsig->lpVtbl->Release(
             g.depth_snapshot_rootsig);
