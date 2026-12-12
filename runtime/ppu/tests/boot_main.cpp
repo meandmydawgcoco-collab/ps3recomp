@@ -285,7 +285,32 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  * backend's headless software path anywhere else -- the same selection
  * runtime/host/host_posix.c makes, so the ticker below is backend-agnostic
  * and a POSIX host gets a frame clock instead of no clock at all. */
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(PS3RECOMP_RSX_VULKAN)
+/* A Windows build with both: Vulkan, which runs the title's shaders on the same
+ * draw engine as Metal, unless PS3RECOMP_RSX_BACKEND=d3d12 or it can't start. */
+extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_d3d12_backend_present(void);
+extern "C" int  rsx_d3d12_backend_pump_messages(void);
+extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_vulkan_backend_present(void);
+extern "C" int  rsx_vulkan_backend_pump_messages(void);
+static bool s_rsx_vulkan = false;
+static int rsx_backend_init(uint32_t w, uint32_t h, const char* title)
+{
+    const char* want = getenv("PS3RECOMP_RSX_BACKEND");
+    if (!want || strcmp(want, "d3d12") != 0) {
+        s_rsx_vulkan = rsx_vulkan_backend_init(w, h, title) == 0;
+        if (s_rsx_vulkan) { fprintf(stderr, "[rsx] renderer: Vulkan\n"); return 0; }
+        fprintf(stderr, "[rsx] Vulkan could not start -- using Direct3D 12\n");
+    }
+    fprintf(stderr, "[rsx] renderer: Direct3D 12\n");
+    return rsx_d3d12_backend_init(w, h, title);
+}
+static void rsx_backend_present(void)
+{ if (s_rsx_vulkan) rsx_vulkan_backend_present(); else rsx_d3d12_backend_present(); }
+static int rsx_backend_pump(void)
+{ return s_rsx_vulkan ? rsx_vulkan_backend_pump_messages() : rsx_d3d12_backend_pump_messages(); }
+#elif defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);

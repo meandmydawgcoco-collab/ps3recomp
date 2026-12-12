@@ -1047,7 +1047,7 @@ endif()
 #
 # The HLE NID table is generated exactly as a port generates it, so the smoke
 # title's firmware imports resolve through the same bridge a game's do.
-if(UNIX)
+if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(NOT Python3_Interpreter_FOUND)
         message(STATUS "  Boot smoke:   no python3; ps3recomp_boot_smoke not built")
@@ -1094,6 +1094,10 @@ if(UNIX)
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
         )
         target_link_libraries(ps3recomp_boot_smoke PRIVATE ps3recomp_runtime)
+        if(WIN32)
+            target_link_libraries(ps3recomp_boot_smoke PRIVATE
+                d3d12 dxgi d3dcompiler dxguid uuid user32 gdi32 winmm ws2_32 ole32 bcrypt dbghelp)
+        endif()
         set_target_properties(ps3recomp_boot_smoke PROPERTIES LINKER_LANGUAGE CXX)
 
         # Where the runnable image lands, so CI and a developer both say
