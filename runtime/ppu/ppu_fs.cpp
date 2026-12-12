@@ -978,6 +978,24 @@ static void cellFsFsync(ppu_context* ctx)
     if (FILE* f = fd_file(fd)) fflush(f);
     ctx->gpr[3] = CELL_OK;
 }
+/* (from, to). Like the others here it was only in libs/filesystem, which a
+ * lifted title's import doesn't reach. lv2 replaces an existing target, and so
+ * does rename() everywhere but on Windows. */
+static void cellFsRename(ppu_context* ctx)
+{
+    char g1[1024], g2[1024], h1[1100], h2[1100];
+    guest_strcpy(g1, (uint32_t)ctx->gpr[3], sizeof g1);
+    guest_strcpy(g2, (uint32_t)ctx->gpr[4], sizeof g2);
+    host_path(h1, sizeof h1, g1);
+    host_path(h2, sizeof h2, g2);
+#ifdef _WIN32
+    const bool ok = MoveFileExA(h1, h2, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    const bool ok = rename(h1, h2) == 0;
+#endif
+    if (ps3_env_once("PS3_FSLOG")) fprintf(stderr, "[fs] Rename '%s' -> '%s' (%s)\n", h1, h2, ok ? "OK" : "FAIL");
+    ctx->gpr[3] = ok ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
+}
 /* (fd, u64 size). The libs/filesystem version looks fds up in its own table,
  * which cellFsOpen here never fills, so it always returned EBADF. */
 static void cellFsFtruncate(ppu_context* ctx)
@@ -1241,6 +1259,7 @@ extern "C" void ppu_fs_register(void)
     ps3_hle_register_ctx(ps3_compute_nid("cellFsMkdir"),    "cellFsMkdir",    cellFsMkdir);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsRmdir"),    "cellFsRmdir",    cellFsRmdir);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsUnlink"),   "cellFsUnlink",   cellFsUnlink);
+    ps3_hle_register_ctx(ps3_compute_nid("cellFsRename"),   "cellFsRename",   cellFsRename);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsFsync"),    "cellFsFsync",    cellFsFsync);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsFtruncate"), "cellFsFtruncate", cellFsFtruncate);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsGetFreeSize"),   "cellFsGetFreeSize",   cellFsGetFreeSize);
