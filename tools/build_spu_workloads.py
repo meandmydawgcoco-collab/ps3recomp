@@ -180,9 +180,12 @@ def main():
                    "--symbol-prefix", prefix, "-o", outdir]
             if img in extra_funcs:
                 cmd += ["--extra-funcs", extra_funcs[img]]
-            if args.merge_chunks:
-                cmd += ["--merge-chunks"]
                 print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
+            resumed = img in args.return_entries or "ALL" in args.return_entries
+            if resumed:
+                cmd += ["--return-entries"]
+            if args.merge_chunks or resumed:
+                cmd += ["--merge-chunks"]
             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
             if subprocess.run(cmd).returncode != 0:
                 sys.exit(f"[build_spu_workloads] lift FAILED for {img}")
