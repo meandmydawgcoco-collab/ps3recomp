@@ -1,0 +1,54 @@
+#version 450
+/* vk_eng_depth_as_color: the bytes a zeta holds, from the floats its depth
+ * aspect copies out as, packed as the colour image they are copied into.
+ *
+ * The value is round(d * (2^bits - 1)) taken exactly, as the engine's
+ * double-precision store takes it (Metal's eng_depth_round, without its 64-bit
+ * integers, which Vulkan does not guarantee): d = m * 2^-s with a 24-bit m, so
+ * the product is under 2^48, half is added and the 64-bit pair is shifted.
+ *
+ * Regenerate after a change:
+ *   glslangValidator -V --vn rsx_vk_depth_color_comp_spv \
+ *     -o rsx_vk_depth_color_comp.spv.h rsx_vk_depth_color.comp */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly  buffer Src { float d[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint  o[]; };
+layout(push_constant) uniform PC { uint w, h, d16; } pc;
+
+uint depth_round(float v, uint bits)
+{
+    const uint top = (1u << bits) - 1u;
+    if (v >= 1.0) return top;
+    if (!(v > 0.0)) return 0u;
+    const uint b = floatBitsToUint(v);
+    const uint e = (b >> 23) & 0xFFu;
+    const uint m = (b & 0x7FFFFFu) | (e != 0u ? 0x800000u : 0u);
+    const uint s = 150u - max(e, 1u);          /* >= 24: v < 1 */
+    if (s > 48u) return 0u;                    /* product < 2^48: under half */
+    uint hi, lo, carry;
+    umulExtended(m, top, hi, lo);
+    const uint half_lo = s <= 32u ? 1u << (s - 1u) : 0u;
+    const uint half_hi = s >  32u ? 1u << (s - 33u) : 0u;
+    lo = uaddCarry(lo, half_lo, carry);
+    hi += half_hi + carry;
+    if (s < 32u) return (hi << (32u - s)) | (lo >> s);
+    return hi >> (s - 32u);
+}
+
+void main()
+{
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (y >= pc.h) return;
+    if (pc.d16 != 0u) {                        /* two R16 texels a word, rows padded even */
+        const uint stride = (pc.w + 1u) / 2u;
+        if (x >= stride) return;
+        const uint at = y * pc.w + x * 2u;
+        const uint a = depth_round(d[at], 16u);
+        const uint b = x * 2u + 1u < pc.w ? depth_round(d[at + 1u], 16u) : 0u;
+        o[y * stride + x] = a | (b << 16);
+    } else {                                   /* R = 15..8, G = 7..0, B = stencil (0), A = 23..16 */
+        if (x >= pc.w) return;
+        const uint v = depth_round(d[y * pc.w + x], 24u);
+        o[y * pc.w + x] = ((v >> 8) & 0xFFu) | ((v & 0xFFu) << 8) | ((v >> 16) << 24);
+    }
+}
