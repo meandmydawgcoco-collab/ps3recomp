@@ -386,6 +386,31 @@ if(PS3RECOMP_RSX_VULKAN)
     # the opt-in Windows Vulkan backend looks glslang up on its own.
     if(WIN32 AND NOT glslang_FOUND)
         find_package(glslang CONFIG QUIET)
+        # LunarG's Windows SDK ships the libraries, but its glslang package
+        # file looks for its targets in a folder that isn't there.
+        set(_vk_sdk "${PS3RECOMP_VULKAN_INCLUDE_DIR}/..")
+        if(NOT TARGET glslang::glslang AND EXISTS "${_vk_sdk}/Lib/SPIRV-Tools-opt.lib"
+           AND EXISTS "${_vk_sdk}/Include/glslang/Public/ShaderLang.h")
+            get_filename_component(_vk_sdk "${_vk_sdk}" ABSOLUTE)
+            add_library(glslang::glslang INTERFACE IMPORTED)
+            target_include_directories(glslang::glslang INTERFACE "${_vk_sdk}/Include")
+            foreach(_lib glslang MachineIndependent GenericCodeGen OSDependent)
+                if(EXISTS "${_vk_sdk}/Lib/${_lib}.lib")
+                    target_link_libraries(glslang::glslang INTERFACE "${_vk_sdk}/Lib/${_lib}.lib")
+                endif()
+            endforeach()
+            add_library(glslang::SPIRV INTERFACE IMPORTED)
+            foreach(_lib SPIRV SPIRV-Tools-opt SPIRV-Tools)
+                if(EXISTS "${_vk_sdk}/Lib/${_lib}.lib")
+                    target_link_libraries(glslang::SPIRV INTERFACE "${_vk_sdk}/Lib/${_lib}.lib")
+                endif()
+            endforeach()
+            add_library(glslang::glslang-default-resource-limits INTERFACE IMPORTED)
+            target_link_libraries(glslang::glslang-default-resource-limits INTERFACE
+                "${_vk_sdk}/Lib/glslang-default-resource-limits.lib")
+            set(glslang_FOUND TRUE)
+            set(glslang_VERSION "from ${_vk_sdk}")
+        endif()
     endif()
     if(glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
         set_source_files_properties(
@@ -805,7 +830,8 @@ endif()
 # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
 # headless software path everywhere else, so Linux -- which has no real backend
 # yet -- can still run the whole guest command stream end to end in CI.
-if(UNIX)
+# On Windows it needs the Vulkan backend: D3D12 has no hooks to read back with.
+if(UNIX OR (WIN32 AND PS3RECOMP_RSX_VULKAN))
     add_executable(ps3recomp_host
         runtime/host/host_posix.c
         runtime/host/host_stubs.c
@@ -814,6 +840,9 @@ if(UNIX)
     if(NOT WIN32)
         # glibc keeps the math functions in a separate library; MSVC does not.
         target_link_libraries(ps3recomp_host PRIVATE m)
+    else()
+        target_link_libraries(ps3recomp_host PRIVATE
+            d3d12 dxgi d3dcompiler dxguid uuid user32 gdi32 winmm ws2_32 ole32 bcrypt)
     endif()
     target_include_directories(ps3recomp_host PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
@@ -941,7 +970,7 @@ if(UNIX)
 
     # The HLSL -> SPIR-V translation cache, memory and disk. Needs glslang
     # only, no GPU.
-    if(PS3RECOMP_SPIRV_TRANSLATION)
+    if(PS3RECOMP_SPIRV_TRANSLATION AND NOT WIN32)   # the test walks its cache with dirent.h
         add_executable(test_shader_spirv
             libs/video/tests/test_shader_spirv.c
             libs/video/rsx_shader_spirv.cpp
@@ -1026,6 +1055,43 @@ if(UNIX)
             set_target_properties(test_vulkan_point_sprite PROPERTIES LINKER_LANGUAGE CXX)
         endif()
     endif()
+endif()
+
+# depth_as_color and the rectangle clears of the Vulkan backend, on the GPU.
+if(PS3RECOMP_RSX_VULKAN AND PS3RECOMP_SPIRV_TRANSLATION AND (WIN32 OR SDL2_FOUND))
+    add_executable(test_vulkan_depth_color
+        libs/video/tests/test_vulkan_depth_color.c
+        libs/video/rsx_shader_spirv.cpp
+        libs/video/rsx_dispatch.c
+        libs/video/rsx_vertex_compact.c
+        libs/video/rsx_vertex_fetch.c
+        libs/video/rsx_texture_layout.c
+        libs/video/rsx_vp_decompiler.c
+        libs/video/rsx_fp_decompiler.c
+        libs/video/rsx_tiling.c
+    )
+    target_compile_definitions(test_vulkan_depth_color PRIVATE PS3RECOMP_RSX_VULKAN=1)
+    target_include_directories(test_vulkan_depth_color PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
+    )
+    target_link_libraries(test_vulkan_depth_color PRIVATE glslang::glslang glslang::SPIRV)
+    if(TARGET glslang::glslang-default-resource-limits)
+        target_link_libraries(test_vulkan_depth_color PRIVATE glslang::glslang-default-resource-limits)
+    endif()
+    if(WIN32)
+        target_link_libraries(test_vulkan_depth_color PRIVATE user32 gdi32)
+    else()
+        if(TARGET SDL2::SDL2)
+            target_link_libraries(test_vulkan_depth_color PRIVATE SDL2::SDL2)
+        else()
+            target_include_directories(test_vulkan_depth_color PRIVATE ${SDL2_INCLUDE_DIRS})
+            target_link_libraries(test_vulkan_depth_color PRIVATE ${SDL2_LIBRARIES})
+        endif()
+        target_link_libraries(test_vulkan_depth_color PRIVATE ${CMAKE_DL_LIBS} Threads::Threads m)
+    endif()
+    set_target_properties(test_vulkan_depth_color PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
 # ---------------------------------------------------------------------------

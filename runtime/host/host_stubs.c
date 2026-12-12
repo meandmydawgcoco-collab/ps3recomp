@@ -129,3 +129,9 @@ uint32_t g_spu_image_span = 0;
 void ppu_dump_bctrl_ring(uint32_t a, const char* tag) { (void)a; (void)tag; }
 uint32_t ps3_spu_image_source_ea(uint32_t img_ea) { return img_ea; }
 
+
+/* The lifted title's function table, which the Windows half of
+ * sys_spu_image_import walks to name its callers. No title, no functions. */
+struct host_func_entry { uint64_t addr; void (*func)(ppu_context*); const char* name; };
+const struct host_func_entry function_table[1] = { { 0, 0, 0 } };
+const uint64_t function_table_count = 0;
