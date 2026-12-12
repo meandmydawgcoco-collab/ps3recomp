@@ -67,8 +67,61 @@ int lv2_deadline_passed(int64_t deadline)
  * polled. Overflow-safe split multiply (rem < qpf, so
  * rem * 79.8e6 < ~8e14 << 2^63).
  * -----------------------------------------------------------------------*/
+
+/* Whether PS3_CLOCK_BOOT_S is set, looked up once: mftb is hot. */
+static int clock_boot_set(void)
+{
+    static int s_on = -1;
+    int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
+    if (on < 0) {
+        const char* e = getenv("PS3_CLOCK_BOOT_S");
+        on = e && *e;
+        __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+
+/* PS3_CLOCK_BOOT_S=<seconds>: how long the console has been up when the title
+ * starts, for a title whose clock arithmetic is in float32. LittleBigPlanet's
+ * frame limiter is: on a host up for ten days a float32 second steps by 62 ms,
+ * and no console is up that long. Up to 8 s of host time is added, so seeds
+ * taken from the clock still differ from run to run. Unset, the guest clocks
+ * count from host boot. Both guest clocks (the timebase and the system time)
+ * read through here, so they stay in step. */
+static uint64_t guest_uptime_ns(void)
+{
+#ifdef _WIN32
+    ensure_qpc_init();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const uint64_t d = (uint64_t)now.QuadPart, q = (uint64_t)s_qpc_freq.QuadPart;
+    const uint64_t host = (d / q) * 1000000000ull + (d % q) * 1000000000ull / q;
+#else
+    const uint64_t host = host_monotonic_ns();
+#endif
+    static uint64_t s_base;        /* host time of the guest's clock 0, + 1 */
+    uint64_t base = __atomic_load_n(&s_base, __ATOMIC_ACQUIRE);
+    if (!base) {
+        const char* e = getenv("PS3_CLOCK_BOOT_S");
+        uint64_t want = 1;
+        if (e && *e) {
+            const uint64_t up = (uint64_t)strtoul(e, NULL, 10) * 1000000000ull + host % 8000000000ull;
+            if (host > up) want = host - up + 1;
+        }
+        /* the first reader decides for all */
+        if (__atomic_compare_exchange_n(&s_base, &base, want, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            base = want;
+    }
+    return host - (base - 1);
+}
+
 uint64_t ppu_timebase_now(void)
 {
+    if (clock_boot_set()) {
+        const uint64_t ns = guest_uptime_ns();
+        return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
+               (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
+    }
 #ifdef _WIN32
     /* Counted from HOST boot, as the PS3 timebase counts from console boot
      * and as the POSIX path below does. A per-process anchor made every
@@ -95,6 +148,7 @@ uint64_t ppu_timebase_now(void)
  * difference meaningless and every such limiter sleep its whole period). */
 uint64_t ps3_system_time_us(void)
 {
+    if (clock_boot_set()) return guest_uptime_ns() / 1000ull;
 #ifdef _WIN32
     /* Time since host boot (#788), as on POSIX: anchoring at the first call
      * gave every launch the same small values and so the same RNG seeds. */
@@ -446,14 +500,13 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     uint64_t sec, nsec;
 
 #ifdef _WIN32
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-
-    /* Convert QPC to seconds + nanoseconds */
-    sec  = (uint64_t)(now.QuadPart / s_qpc_freq.QuadPart);
-    uint64_t remainder = (uint64_t)(now.QuadPart % s_qpc_freq.QuadPart);
-    nsec = (remainder * 1000000000ULL) / (uint64_t)s_qpc_freq.QuadPart;
+    /* The calendar clock, as CLOCK_REALTIME below: seconds since 1970. This
+     * was the QPC, so a title asking the date got the host's uptime. */
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t t = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
+    sec  = t / 10000000ull;
+    nsec = (t % 10000000ull) * 100ull;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);

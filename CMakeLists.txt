@@ -509,6 +509,19 @@ if(PS3RECOMP_BUILD_TESTS)
     # the suite runs everywhere -- and is the arm64 memory-model regression
     # net for the lv2 sync primitives.
     add_subdirectory(tests/sync_stress)
+    # PS3_CLOCK_BOOT_S, and the calendar clock.
+    add_executable(test_clock_boot tests/test_clock_boot.c runtime/host/host_stubs.c)
+    target_include_directories(test_clock_boot PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(test_clock_boot PRIVATE ps3recomp_runtime)
+    if(WIN32)
+        target_link_libraries(test_clock_boot PRIVATE
+            d3d12 dxgi d3dcompiler dxguid uuid user32 gdi32 winmm ws2_32 ole32 bcrypt)
+    else()
+        target_link_libraries(test_clock_boot PRIVATE m)
+    endif()
+    set_target_properties(test_clock_boot PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME clock_boot COMMAND test_clock_boot 30)
+    add_test(NAME clock_host COMMAND test_clock_boot)
     # cellFiber switches contexts with Windows fibers on Windows and ucontext
     # everywhere else. Apple deprecated the ucontext routines and gates both
     # them and the shape of ucontext_t on _XOPEN_SOURCE, so whether that path
