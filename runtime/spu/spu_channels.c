@@ -267,6 +267,12 @@ static uint64_t spu_float_mode_enter(void)
     if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
     __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
     return v;
+#elif SPU_X86_RZ
+    /* The lifted SPU sources are built for this mode (spu_helpers.h), so it is not optional. */
+    const uint32_t v = _mm_getcsr();
+    if ((v & ~0x3Fu) == SPU_MXCSR_RZFZ) return ~0ull;
+    _mm_setcsr(SPU_MXCSR_RZFZ);
+    return v;
 #else
     return ~0ull;
 #endif
@@ -275,6 +281,8 @@ static void spu_float_mode_leave(uint64_t outer)
 {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
     if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
+#elif SPU_X86_RZ
+    if (outer != ~0ull) _mm_setcsr((uint32_t)outer);
 #else
     (void)outer;
 #endif

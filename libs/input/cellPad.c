@@ -75,6 +75,10 @@ static double pad_clock(unsigned long long t0_ms)
 
 #define PAD_MAX_HOST_PORTS  4  /* XInput supports max 4; SDL may support more */
 
+#include "ps3emu/host_options.h"
+ps3_host_options g_ps3_host_options = { .vsync = 1, .rumble_percent = 100, .volume_percent = 100 };
+static ps3_host_pad s_host_raw[PAD_MAX_HOST_PORTS];
+
 typedef struct {
     int  connected;
     u16  buttons;           /* CELL_PAD_CTRL_* bitmask */
@@ -191,6 +195,9 @@ static unsigned long long pad_now_ms(void);
 /* The two host motor levels (0-65535) for a PS3 actuator request. */
 static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
 {
+    const u32 percent = (u32)g_ps3_host_options.rumble_percent;
+    large = (u8)(large * percent / 100u);
+    if (!percent) small_on = 0;
     *lo = (u16)(large * 257u);
     *hi = small_on ? 0xFFFFu : 0u;
 }
@@ -446,6 +453,7 @@ static void pad_poll_xinput(void)
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
             s_host_state[i].connected = 0;
+            s_host_raw[i].connected = 0;
             continue;
         }
         XINPUT_STATE state;
@@ -455,6 +463,7 @@ static void pad_poll_xinput(void)
                                       : ERROR_DEVICE_NOT_CONNECTED;
         if (result != ERROR_SUCCESS) {
             pad_host_release(&s_host_state[i]);
+            memset(&s_host_raw[i], 0, sizeof s_host_raw[i]);
             s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
                                  + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
             continue;
@@ -463,6 +472,8 @@ static void pad_poll_xinput(void)
 
         s_host_state[i].connected = 1;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
+        s_host_raw[i] = (ps3_host_pad){ 1, gp->wButtons, gp->bLeftTrigger, gp->bRightTrigger,
+                                        gp->sThumbLX, gp->sThumbLY, gp->sThumbRX, gp->sThumbRY };
 
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
         u16 btns = 0;
@@ -829,7 +840,20 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
-    if (!s_host_state[0].connected) pad_poll_keyboard();
+    if (g_ps3_host_options.pad_map) {
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+            if (i && !s_host_raw[i].connected) continue;
+            ps3_pad_report r = { 1, 0, 128, 128, 128, 128, 0, 0 };
+            g_ps3_host_options.pad_map(i, &s_host_raw[i], &r);
+            PadHostState* hs = &s_host_state[i];
+            pad_host_release(hs);
+            hs->connected = r.connected;
+            hs->buttons   = r.buttons;
+            hs->analog_lx = r.lx; hs->analog_ly = r.ly;
+            hs->analog_rx = r.rx; hs->analog_ry = r.ry;
+            hs->trigger_l2 = r.l2; hs->trigger_r2 = r.r2;
+        }
+    } else if (!s_host_state[0].connected) pad_poll_keyboard();
     pad_track_assign();
     pad_unlock();
 }
@@ -1166,6 +1190,9 @@ skip_inject: ;
                 fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
                         steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
         } } }
+    if (port_no == 0)
+        g_ps3_host_options.pad_buttons = (u32)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8 |
+                                         (u32)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF);
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;

@@ -1,0 +1,54 @@
+/* What a port's own settings menu changes while the title runs. Everything
+ * starts out as it is without a menu. Defined in libs/input/cellPad.c. */
+#ifndef PS3EMU_HOST_OPTIONS_H
+#define PS3EMU_HOST_OPTIONS_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A pad as XInput reports it: buttons are XINPUT_GAMEPAD_*, up is positive. */
+typedef struct {
+    int      connected;
+    uint16_t buttons;
+    uint8_t  lt, rt;
+    int16_t  lx, ly, rx, ry;
+} ps3_host_pad;
+
+/* What the title reads: buttons are CELL_PAD_CTRL_*, sticks 0-255 with 128 in
+ * the middle and up at 0. */
+typedef struct {
+    int      connected;
+    uint16_t buttons;
+    uint8_t  lx, ly, rx, ry, l2, r2;
+} ps3_pad_report;
+
+typedef struct {
+    volatile int vsync;             /* 1; 0: pictures are shown at once (Vulkan) */
+    volatile int stretch;           /* 0: the picture keeps its shape */
+    volatile int rumble_percent;    /* 100 */
+    volatile int volume_percent;    /* 100 */
+    volatile int render_percent;    /* how large the title is drawn, in its own size; 0: 100 (Vulkan) */
+    volatile int anisotropy;        /* 0: textures are filtered as the title asks, else up to 16 times (Vulkan) */
+    volatile uint32_t pad_buttons;  /* what port 0 last held down: CELL_PAD DIGITAL2 << 8 | DIGITAL1 */
+    /* Turns a host pad (port 0 also without one) into the title's, in place of
+     * the fixed layout and the keyboard fallback. */
+    void (*pad_map)(int port, const ps3_host_pad* pad, ps3_pad_report* out);
+    /* A key pressed in the game's window: nonzero when it's dealt with. */
+    int  (*key_down)(unsigned key);
+} ps3_host_options;
+
+extern ps3_host_options g_ps3_host_options;
+
+#ifdef _WIN32
+/* The Vulkan window (HWND) or NULL, whether it is full screen, and a request
+ * to change that from any thread. */
+void* rsx_vulkan_window_handle(void);
+int   rsx_vulkan_window_fullscreen(void);
+void  rsx_vulkan_window_set_fullscreen(int on);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+#endif

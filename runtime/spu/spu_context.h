@@ -439,6 +439,10 @@ typedef struct spu_context {
      * reservation ends on this thread. Owner thread only. */
     uint32_t coh_live_line;
     int coh_live_counted;
+
+    /* Which piece of a merged lifted function to start at (tools/spu_locals.py
+     * of a title): written by the piece's own entry point, read at once. */
+    uint32_t comp_entry;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -1098,6 +1102,25 @@ void spu_direct_init(void);
         return;                                                               \
     } while (0)
 #endif
+
+/* For lifted code whose registers live in locals, pieces that branch to each
+ * other merged into one C function: SPU_STAY is SPU_DIRECT to a piece of the
+ * same function, a goto under the same conditions. When they don't hold it
+ * falls through, and the code after it writes the registers back and takes the
+ * trampoline. SPU_TAIL is for the entry points. */
+#ifdef SPU_DIRECT_TAILCALLS
+#define SPU_TAIL __attribute__((musttail))
+#else
+#define SPU_TAIL
+#endif
+#define SPU_STAY(ctx, PC, LABEL) do {                                         \
+        const uint32_t _dpc = (uint32_t)(PC);                                 \
+        (ctx)->pc = _dpc;                                                     \
+        if (__builtin_expect(g_spu_direct > 0, 1) && (_dpc & SPU_LS_MASK) &&  \
+            (ctx)->steps && !g_spu_stack_reset_hint[(_dpc >> 2) & 1023u] &&    \
+            !((ctx)->int_enable && ((ctx)->event_status & (ctx)->event_mask))) \
+            goto LABEL;                                                       \
+    } while (0)
 
 /* Depth-aware SPU link return (`bi $r0`): host `return` while a matched
  * brsl/bisl frame is live (host_depth>0); at 0 the frame was destroyed (task

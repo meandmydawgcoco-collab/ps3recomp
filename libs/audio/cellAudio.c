@@ -162,6 +162,7 @@ static mutex_t       s_audio_mutex;
 
 /* Output mix buffer (stereo, one block worth) */
 static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+#include "ps3emu/host_options.h"
 
 /* ---------------------------------------------------------------------------
  * Host audio output backend
@@ -549,6 +550,20 @@ static void audio_mix_one_block(void)
 
     mutex_unlock(&s_audio_mutex);
 
+    {   /* the player's own volume, moved to over a block so it never clicks */
+        static float gain = 1.0f;
+        const float want = (float)g_ps3_host_options.volume_percent / 100.0f;
+        if (gain != 1.0f || want != 1.0f) {
+            const float step = (want - gain) / (float)CELL_AUDIO_BLOCK_SAMPLES;
+            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES; i++) {
+                gain += step;
+                s_mix_buffer[i * 2] *= gain;
+                s_mix_buffer[i * 2 + 1] *= gain;
+            }
+            gain = want;
+        }
+    }
+
     /* Clip to [-1.0, 1.0] */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
         if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
@@ -615,34 +630,47 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       if (set_mm && !set_mm(L"Pro Audio", &task))
           fprintf(stderr, "[cellAudio] MMCSS Pro Audio unavailable (%lu)%c", (unsigned long)GetLastError(), 10); }
 
-    /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
-     * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
-     * WASAPI buffer can never reach, so it mixed ~225 blocks/s and the device
-     * dropped the surplus: 20% of the audio thrown away, and a guest mixer
-     * (GH3's FMOD) that could not keep ahead of the read index played gaps.
-     * With no device, pace on the performance counter instead. */
-    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    /* One block, and one guest event, every 5.33 ms as on the console. Mixing
+     * whenever the device has room follows the device's pulls instead, two
+     * blocks every 10 ms, and the guest's events come in pairs, the second while
+     * its mixer may still work on the first (the POSIX loop below). The
+     * device's queue only steers: the beat runs a little fast while it is below
+     * QUEUED blocks and a little slow above, which also covers the drift between
+     * the two clocks. */
+    enum { QUEUED = 7 };
+    LARGE_INTEGER qf; QueryPerformanceFrequency(&qf);
+    const double ms = 1000.0 / (double)qf.QuadPart;
+    const double period = 1000.0 * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE;
+    double due = 0.0;
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
     unsigned long long blocks = 0;
+    memset(s_mix_buffer, 0, sizeof s_mix_buffer);
+    if (audio_backend_room() >= 0)
+        for (int i = 0; i < QUEUED; i++) audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
     while (s_mix_thread_running) {
+        LARGE_INTEGER now_c; QueryPerformanceCounter(&now_c);
+        const double now = (double)now_c.QuadPart * ms;
+        if (due - now > 0.05) {
+            LARGE_INTEGER in; in.QuadPart = -(LONGLONG)((due - now) * 10000.0);
+            if (timer && SetWaitableTimer(timer, &in, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 50);
+            else Sleep(1);
+            continue;
+        }
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+        double step = period;
 #if AUDIO_BACKEND_WASAPI
-        /* Device queue under half a block: it is about to play silence (an
-         * audible click/stutter). AUDIO_RATE reports how often. */
-        if (room >= 0 && blocks > 64 &&
-            (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_wasapi_buf_frames) g_audio_underruns++;
-#endif
-        if (room < 0) {
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const long long due = q0.QuadPart +
-                (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-            if (now.QuadPart < due) { Sleep(1); continue; }
-            /* More than 50 ms behind (device just went away, a debugger
-             * stop): drop the backlog instead of mixing it in a burst. */
-            if (now.QuadPart - due > qf.QuadPart / 20)
-                q0.QuadPart = now.QuadPart -
-                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
+        if (room >= 0) {
+            const int queued = (int)s_wasapi_buf_frames - room;
+            if (queued < (QUEUED - 1) * CELL_AUDIO_BLOCK_SAMPLES) step *= 0.9;
+            else if (queued > (QUEUED + 1) * CELL_AUDIO_BLOCK_SAMPLES) step *= 1.02;
+            /* Under half a block: it is about to play silence (an audible
+             * click/stutter). AUDIO_RATE reports how often. */
+            if (blocks > 64 && queued <= CELL_AUDIO_BLOCK_SAMPLES / 2) g_audio_underruns++;
         }
+#endif
+        /* a late block is followed by the next at the usual distance, never at once */
+        due = now - due > 1.0 ? now + step * 0.9 : due + step;
         blocks++;
         /* Mix and submit one block */
         audio_mix_one_block();
@@ -676,6 +704,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         audio_notify_event_queues();
     }
 
+    if (timer) CloseHandle(timer);
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
 }

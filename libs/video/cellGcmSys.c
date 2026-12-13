@@ -3817,7 +3817,8 @@ void cellGcmSetSecondVHandler(CellGcmSecondVHandler handler)
 /* NID: 0x0B4B62D5 */
 void cellGcmSetUserHandler(CellGcmUserHandler handler)
 {
-    printf("[cellGcmSys] SetUserHandler(opd=0x%08X)\n", (unsigned)(size_t)handler);
+    if (s_user_handler_opd != (u32)(size_t)handler)   /* a title can set it again for every frame */
+        printf("[cellGcmSys] SetUserHandler(opd=0x%08X)\n", (unsigned)(size_t)handler);
     s_user_handler_opd = (u32)(size_t)handler;
     s_user_handler = handler;
     gcm_update_handler_mask();

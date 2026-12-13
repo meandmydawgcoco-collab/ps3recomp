@@ -343,6 +343,10 @@ typedef struct rsx_draw_backend {
                         u32 vb_off, u32 vertex_count, u32 stride,
                         u32 ib_off, u32 index_count);
     u64  (*commit_serial)(void* user, u64* completed);
+    /* Optional. The size of one of the colour target's pixels in the engine's:
+     * below 1 where the backend draws larger than the title asks for. It goes
+     * to the fragment program in fp_alpha.w; without it that stays 0. */
+    float (*target_pixel)(void* user, u32 surface);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */

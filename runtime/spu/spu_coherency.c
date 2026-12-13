@@ -134,6 +134,10 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
 
+/* The same, one byte a line: a title's lifted stores can test it in three
+ * instructions. Only pages around reserved or stored-to lines are touched. */
+unsigned char g_spu_coh_map[SPU_COH_LINES];
+
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
  * that runs no SPU code, and keeps every existing test that stores through
@@ -252,6 +256,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     const unsigned char bit = (unsigned char)(1u << (line & 7));
     if (!(s_coh_bitmap[line >> 3] & bit))
         s_coh_bitmap[line >> 3] |= bit;
+    if (!g_spu_coh_map[line]) g_spu_coh_map[line] = 1;
     if (!g_spu_coh_bits)
         g_spu_coh_bits = s_coh_bitmap;
 

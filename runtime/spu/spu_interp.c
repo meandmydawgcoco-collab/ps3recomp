@@ -18,6 +18,16 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 
+uint32_t spu_registry_size(void);   /* lifted functions registered so far (spu_channels.c) */
+
+#ifndef SPU_TLS
+#  if defined(_MSC_VER)
+#    define SPU_TLS __declspec(thread)
+#  else
+#    define SPU_TLS __thread
+#  endif
+#endif
+
 #include "spu_interp_tables.inc"   /* spu_op enum, spu_op_name[], spu_decode_tab[] */
 
 /* Work descriptor for the next SYS_SPU_THREAD_STOP_RECEIVE_EVENT service, set
@@ -85,12 +95,60 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
+/* What the interpreter already worked out about an instruction, per host thread.
+ * Code with no lift runs the same few hundred instructions millions of times a
+ * second, and each step used to decode the word and ask the registry again
+ * whether a lift starts there.
+ *  - The decode depends on the word and its address, and both are compared, so
+ *    rewritten code is decoded afresh.
+ *  - "No lift starts here" holds while everything the resolver reads is the
+ *    same (the list in spu_channels.c, dispatch cache): the context's lifetime,
+ *    its resident code, image, overlay and task, and the registry. `key` is a
+ *    number for that set, replaced whenever any of it differs. */
+typedef struct { spu_ins d; uint32_t insn, tag, nolift; } spu_icache_ent;   /* tag: pc | 1, so a zeroed entry is empty */
+#define SPU_ICACHE_ENTRIES 8192u
+static SPU_TLS spu_icache_ent t_icache[SPU_ICACHE_ENTRIES];
+typedef struct { uint32_t id, residency, rgen; int image, ovl, task; uint32_t key; } spu_nolift_key;
+static SPU_TLS spu_nolift_key t_nolift;
+
+static inline uint32_t spu_nolift_current(const spu_context* ctx) {
+    spu_nolift_key* k = &t_nolift;
+    const uint32_t rgen = spu_registry_size();   /* append-only */
+    if (ctx->dcache_id && k->id == ctx->dcache_id && k->residency == ctx->dcache_residency &&
+        k->rgen == rgen && k->image == ctx->image_id && k->ovl == ctx->resident_ovl &&
+        k->task == ctx->resident_task) return k->key;
+    k->id = ctx->dcache_id; k->residency = ctx->dcache_residency; k->rgen = rgen;
+    k->image = ctx->image_id; k->ovl = ctx->resident_ovl; k->task = ctx->resident_task;
+    if (!++k->key) {   /* wrapped: forget what older keys said */
+        for (uint32_t i = 0; i < SPU_ICACHE_ENTRIES; i++) t_icache[i].nolift = 0;
+        k->key = 1;
+    }
+    return k->key;
+}
+/* Does a lifted function start at ctx->pc? */
+static inline int spu_lift_starts_here(spu_context* ctx) {
+    spu_icache_ent* e = &t_icache[(ctx->pc >> 2) & (SPU_ICACHE_ENTRIES - 1)];
+    if (ctx->dcache_id && e->tag == (ctx->pc | 1u) && e->nolift && e->nolift == spu_nolift_current(ctx)) return 0;
+    if (spu_lifted_lookup(ctx, ctx->pc)) return 1;
+    if (ctx->dcache_id) {   /* read after the resolver, which may settle a pending load */
+        if (e->tag != (ctx->pc | 1u)) { e->tag = ctx->pc | 1u; e->insn = 0; spu_decode1(0, ctx->pc, &e->d); }
+        e->nolift = spu_nolift_current(ctx);
+    }
+    return 0;
+}
+
 static int spu_step(spu_context* ctx) {
     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
     const uint8_t* p = ctx->ls;
     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
                   | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode1(insn, pc, &d);
+    spu_icache_ent* const ic = &t_icache[(pc >> 2) & (SPU_ICACHE_ENTRIES - 1)];
+    if (ic->insn != insn || ic->tag != (pc | 1u)) {
+        spu_decode1(insn, pc, &ic->d);
+        if (ic->tag != (pc | 1u)) { ic->tag = pc | 1u; ic->nolift = 0; }
+        ic->insn = insn;
+    }
+    const spu_ins d = ic->d;
     uint32_t next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
@@ -493,7 +551,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
          * another image's functions that happen to share an LS address. */
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
+        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lift_starts_here(ctx))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
         g_spu_interp_last_pc = ctx->pc;
         if (_g1>0) {
             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);

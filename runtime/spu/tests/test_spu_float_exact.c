@@ -169,9 +169,15 @@ static int all_passes(long scale, const char* mode)
     return 0;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+#if SPU_X86_RZ
+#define SPU_FPCR_RZFZ SPU_MXCSR_RZFZ
+static uint64_t fpcr_get(void) { return _mm_getcsr() & ~0x3Fu; }
+static void fpcr_set(uint64_t v) { _mm_setcsr(v ? (uint32_t)v : SPU_MXCSR_HOST); }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+#endif
+#if SPU_X86_RZ || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS))
 /* SPU_FLOAT_RZ: double precision and frds must give the default-FPCR answer on a thread whose
  * FPCR is round toward zero with flush-to-zero; FPCR must be back afterwards. */
 static long dp_under_rz(long n)
@@ -206,8 +212,12 @@ static long dp_under_rz(long n)
 int main(int argc, char** argv)
 {
     const long scale = argc > 1 ? atol(argv[1]) : 1;
+#if SPU_X86_RZ
+    int rc = 0;     /* spu_fa.. only have the native form in such a build */
+#else
     int rc = all_passes(scale, "default (round to nearest)");
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+#endif
+#if SPU_X86_RZ || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS))
     /* SPU_FLOAT_RZ: the same passes on a thread running round toward zero with flush-to-zero,
      * where spu_fa.. take their native form. */
     fpcr_set(SPU_FPCR_RZFZ);

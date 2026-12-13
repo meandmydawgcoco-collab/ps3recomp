@@ -142,6 +142,7 @@ typedef struct {
     u32 conv;              /* depth_as_color of the depth at conv_serial, or 0 */
     u32 conv_w, conv_h, conv_fmt;
     u64 conv_serial;
+    u64 conv_pass;         /* g.pass_serial that conv was made in, or 0   */
     u32 last_use;          /* g.frames when last bound or sampled             */
     u32 ext_w, ext_h;      /* the largest clip it was bound with: past it,
                             * nothing was drawn or cleared (eng_clear_rect) */
@@ -1255,6 +1256,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     if (z->dbz_copy && g.be->texture_release) g.be->texture_release(g.be->user, z->dbz_copy);
     z->dbz_copy = 0; z->dbz_w = z->dbz_h = 0; z->dbz_serial = 0;
     z->conv = 0;
+    z->conv_pass = 0;
     z->location = location; z->offset = offset;
     z->w = want_w; z->h = want_h;
     z->handle = handle;
@@ -1330,7 +1332,21 @@ static int s_depth_via_guest;
  * shadow map, takes the same way: without it every read of a freshly
  * rendered shadow map is a wait for the GPU plus a decode and an upload of
  * up to 2 MB. Returns the view, or 0 for the store through guest memory. */
-static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
+static int eng_depth_per_pass(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_DEPTH_PER_PASS"); on = e && *e && atoi(e) != 0; }
+    return on;
+}
+
+/* PS3RECOMP_ENG_DEPTH_PER_PASS=1: the depth a draw reads from the zeta it also
+ * tests against is converted once per pass, by the first such draw, instead of
+ * after every depth write. LittleBigPlanet's objects each read the scene's
+ * depth and write theirs, so a frame of 300 draws converted the 2560x720 zeta
+ * 100 times, 600 ms of a Radeon 890M. A new pass (g.pass_serial) or a clear
+ * of the zeta retires it. Off by default: a title may count on seeing what the
+ * pass itself wrote. */
+static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t, u32 current_zslot)
 {
     eng_zdepth* z = &g.zdepths[slot];
     const u32 base_fmt = t->format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
@@ -1346,7 +1362,9 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
     if (!t->width || !t->height || t->width > used_w || t->height > used_h ||
         t->pitch != z->pitch)
         return 0;
-    if (!z->conv || z->conv_serial != z->depth_serial || z->conv_fmt != base_fmt ||
+    const int shared = slot == current_zslot && eng_depth_per_pass() &&
+                       z->conv_pass && z->conv_pass == g.pass_serial;
+    if (!z->conv || (z->conv_serial != z->depth_serial && !shared) || z->conv_fmt != base_fmt ||
         z->conv_w != t->width || z->conv_h != t->height) {
         const u32 tex = g.be->depth_as_color(g.be->user, z->handle, t->width, t->height,
                                              base_fmt);
@@ -1355,6 +1373,7 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
         z->conv = tex;
         z->conv_w = t->width; z->conv_h = t->height; z->conv_fmt = base_fmt;
         z->conv_serial = z->depth_serial;
+        z->conv_pass = g.pass_serial;
     }
     return g.be->surface_view(g.be->user, z->conv, t->remap & 0xFFFFu, t->format);
 }
@@ -1997,6 +2016,25 @@ static u32 eng_vtex_mask(void)
     return mask;
 }
 
+/* The colour surface `t` reads the top-left part of, or NULL. A target keeps
+ * its size when a smaller clip is drawn at its address and pitch
+ * (eng_surface_get), so a texture over what that clip drew names less than the
+ * surface holds, and its coordinates have to stop there too. LittleBigPlanet
+ * draws its videos 640x360 into what was a 1280x720 target, and they filled a
+ * quarter of the screen they play on. */
+static const eng_surface* eng_partly_read_surface(const rsx_dsp_texture* t)
+{
+    if (!(t->format & RSX_TEX_FMT_LINEAR) || t->cubemap) return NULL;
+    for (u32 i = 0; i < g.n_surfaces; i++) {
+        const eng_surface* s = &g.surfaces[i];
+        if (!s->handle || s->location != t->location || s->offset != t->offset) continue;
+        if (s->aa_grid != (1u | (1u << 8)) || s->pitch != t->pitch) return NULL;
+        if (t->width > s->w || t->height > s->h) return NULL;
+        return t->width < s->w || t->height < s->h ? s : NULL;
+    }
+    return NULL;
+}
+
 /* Units addressed in texels (RSX_TEX_FMT_UNNORM), with each one's size in
  * dim. No host sampling mode is unnormalised for these, so the fragment
  * program divides the coordinates instead, and the divisor makes the sizes
@@ -2008,11 +2046,21 @@ static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         dim[u][0] = dim[u][1] = dim[u][2] = 0;
-        if (!t.enabled || !(t.format & RSX_TEX_FMT_UNNORM) || !t.width || !t.height)
+        if (!t.enabled || !t.width || !t.height) continue;
+        const eng_surface* part = eng_partly_read_surface(&t);
+        if (!(t.format & RSX_TEX_FMT_UNNORM)) {
+            /* 0..1 is the texture's part of a larger target. The divisors are
+             * whole numbers, so only a target a whole number of times larger. */
+            if (!part || part->w % t.width || part->h % t.height) continue;
+            mask |= 1u << u;
+            dim[u][0] = part->w / t.width;
+            dim[u][1] = part->h / t.height;
+            dim[u][2] = 1u;
             continue;
+        }
         mask |= 1u << u;
-        dim[u][0] = t.width;
-        dim[u][1] = t.height;
+        dim[u][0] = part ? part->w : t.width;
+        dim[u][1] = part ? part->h : t.height;
         dim[u][2] = t.depth;
     }
     return mask;
@@ -3108,7 +3156,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 const u32 snap = eng_zdepth_snapshot((u32)zsrc, t.width, t.height);
                 if (snap) { textures[u] = snap; continue; }
             }
-            const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
+            const u32 conv = eng_zdepth_as_color((u32)zsrc, &t, current_zslot);
             if (conv) { textures[u] = conv; continue; }
             if (eng_zdepth_to_guest((u32)zsrc)) {
                 textures[u] = eng_texture_slot(t.location, t.offset, t.format,
@@ -4021,7 +4069,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
       const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
       alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
       alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
-      alpha[3] = 0.0f;
+      alpha[3] = g.be->target_pixel ? g.be->target_pixel(g.be->user, g.surfaces[target].handle) : 0.0f;
       if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
 
     if (point_key) { float* grid = (float*)(g.fp_cb + fp_base_rows * 16u);
@@ -4255,6 +4303,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             if (!partial) g.zdepths[zslot].had_write = 0;
             g.zdepths[zslot].snapshot_valid = 0;
             eng_zdepth_wrote(zslot, &sf);
+            g.zdepths[zslot].conv_pass = 0;
         }
     }
 }
