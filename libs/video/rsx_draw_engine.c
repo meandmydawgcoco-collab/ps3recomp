@@ -4330,7 +4330,7 @@ static u32 eng_present_surface(u32 buffer_id)
  * frame clock takes) or a host present of a named buffer each advance
  * s_eng_flip_serial, and a second present of the same flip does not count.
  * With no flip ever noted, every present is a frame. */
-static u32 s_eng_flip_serial, s_eng_hooked_serial;
+static u32 s_eng_flip_serial, s_eng_hooked_serial, s_eng_shown_serial;
 static void eng_frame_hooks(void)
 {
     if (s_eng_flip_serial && s_eng_flip_serial == s_eng_hooked_serial) return;
@@ -4356,6 +4356,7 @@ static void eng_present(u32 buffer_id)
     pd_present(target);
     g.last_present_surface = target;
     g.be->present(g.be->user, g.surfaces[target].handle);
+    s_eng_shown_serial = s_eng_flip_serial;
     g.frames++;
     g.pass_serial++;    /* a frame ends every pass: no copy is shared into the next */
     s_dbz_pass_key = 0;   /* a present ends the pass (eng_dbz_pass_note) */
@@ -4560,6 +4561,9 @@ void rsx_draw_engine_present(void)
                     s_single_present_skipped);
         return;
     }
+    /* Nor a flip the GCM layer named (rsx_draw_engine_note_flip) twice: a host
+     * that sees both the pending flip and a new flip count presents for each. */
+    if (eng_single_present() && s_eng_flip_serial && s_eng_flip_serial == s_eng_shown_serial) return;
     eng_present(g.last_flip_buffer);
 }
 

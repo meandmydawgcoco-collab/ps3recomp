@@ -1935,9 +1935,15 @@ static void vk_window_open(const char* title)
     wc.lpfnWndProc = vk_wndproc;
     wc.hInstance = GetModuleHandleA(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);   /* until the first picture */
     wc.lpszClassName = "ps3recomp_vulkan";
     RegisterClassExA(&wc);   /* a second init finds the class already registered */
     RECT wr = { 0, 0, (LONG)s_vk.width, (LONG)s_vk.height };
+    /* A process that knows the display's scale sizes its own window by it. */
+    { HDC dc = GetDC(NULL);
+      const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+      if (dc) ReleaseDC(NULL, dc);
+      wr.right = MulDiv(wr.right, dpi, 96); wr.bottom = MulDiv(wr.bottom, dpi, 96); }
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
     /* Keep the display awake, as the D3D12 and null backends do. */
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -1945,7 +1951,7 @@ static void vk_window_open(const char* title)
     s_vk.fullscreen = 0;
     s_vk.window = CreateWindowExA(0, "ps3recomp_vulkan",
                                   title && title[0] ? title : "ps3recomp",
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+                                  WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                   wr.right - wr.left, wr.bottom - wr.top,
                                   NULL, NULL, GetModuleHandleA(NULL), NULL);
     s_vk.windowed = 1;
@@ -1955,9 +1961,14 @@ static void vk_window_open(const char* title)
         vk_window_drop(why);
         return;
     }
+    {   /* the title is UTF-8 */
+        wchar_t w[256];
+        if (title && title[0] && MultiByteToWideChar(CP_UTF8, 0, title, -1, w, 256)) SetWindowTextW(s_vk.window, w);
+    }
     /* PS3RECOMP_FULLSCREEN=1 (--fullscreen), the same for every backend; PS3RECOMP_VK_FULLSCREEN is the older name. */
     if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN"))
         vk_window_set_fullscreen(1);
+    ShowWindow(s_vk.window, SW_SHOW);   /* not before: it would be seen changing size */
     s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
     s_vk.inst_exts[1] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
     s_vk.inst_ext_count = 2;
@@ -2227,10 +2238,16 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
                           0, 0, NULL, 0, NULL, 1, &b);
     const vk_rect fit = vk_window_fit();
     if (fit.w != s_vk.sc_extent.width || fit.h != s_vk.sc_extent.height) {
-        /* The bars. The clear and the blit write disjoint pixels, so they need no barrier between them. */
+        /* The bars. The clear covers the whole image, so the blit has to wait for it: without the barrier some of
+         * the clear landed on top of the picture, as black blocks (AMD RDNA 3.5, a maximized window). */
         static const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
         pvkCmdClearColorImage(cb, s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
                               &b.subresourceRange);
+        VkImageMemoryBarrier cleared = b;
+        cleared.srcAccessMask = cleared.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cleared.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &cleared);
     }
     VkImageBlit blit = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
