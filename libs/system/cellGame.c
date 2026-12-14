@@ -360,12 +360,37 @@ const char* cellGame_get_hdd_title_id(void)
  * answer stays the local NOTPATCH: the firmware's static non-patch literal
  * (0x8002CB06, its INTERNAL value) was only proven on a successful lookup and
  * the live boot value is unobserved, so that mapping awaits a console probe. */
+/* PS3_GAME_PATCH=1: boot as a disc title with its game update installed in
+ * /dev_hdd0/game/<title> (what a console does once an update is on the HDD).
+ * BootCheck then reports CELL_GAME_ATTRIBUTE_PATCH and PatchCheck opens a
+ * session on the update's folder, so ContentPermit hands the title
+ * /dev_hdd0/game/<title>/USRDIR. LBP 1.30 only reads its patchN.farc files and
+ * brg_patch.map from that folder when it was booted this way. Off by default:
+ * a disc build (LBP 1.01) must not pick up a newer update's data. */
+static int game_patch_boot(void)
+{
+    const char* e = getenv("PS3_GAME_PATCH");
+    return e && *e && *e != '0';
+}
+
 s32 cellGamePatchCheck(CellGameContentSize* size, u32 reserved)
 {
-    (void)size;
     if (reserved) {
         printf("[cellGame] PatchCheck(reserved=0x%X) -> PARAM\n", reserved);
         return CELL_GAME_ERROR_PARAM;
+    }
+    if (game_patch_boot()) {
+        uint32_t size_ea = (uint32_t)(uintptr_t)size;
+        if (size_ea) {
+            vm_write32(size_ea + 0, (u32)content_free_kb_reported());
+            vm_write32(size_ea + 4, (uint32_t)CELL_GAME_SIZEKB_NOTCALC);
+            vm_write32(size_ea + 8, 4);
+        }
+        s_check_is_disc = 0;
+        strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
+        s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+        printf("[cellGame] PatchCheck() -> patch in /dev_hdd0/game/%s\n", s_check_dir);
+        return CELL_OK;
     }
     printf("[cellGame] PatchCheck() -> not a patch\n");
     return CELL_GAME_ERROR_NOTPATCH;
@@ -400,7 +425,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     uint32_t dir_ea  = (uint32_t)(uintptr_t)dirName;
 
     if (type_ea) vm_write32(type_ea, (uint32_t)s_game_type);
-    if (attr_ea) vm_write32(attr_ea, 0);
+    if (attr_ea) vm_write32(attr_ea, game_patch_boot() ? 1u /* CELL_GAME_ATTRIBUTE_PATCH */ : 0u);
 
     if (size_ea) {
         vm_write32(size_ea + 0, (u32)content_free_kb_reported());

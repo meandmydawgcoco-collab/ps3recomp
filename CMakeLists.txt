@@ -187,6 +187,7 @@ if(WIN32)
         ws2_32      # Winsock for network modules
         ole32       # COM for WASAPI audio
         bcrypt      # BCryptGenRandom for SSL RNG
+        synchronization  # WaitOnAddress: a game thread sleeps until an SPU writes
     )
 else()
     # cellPad and cellAudio select their SDL2 backends unconditionally off

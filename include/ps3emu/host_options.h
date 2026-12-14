@@ -36,6 +36,10 @@ typedef struct {
     void (*pad_map)(int port, const ps3_host_pad* pad, ps3_pad_report* out);
     /* A key pressed in the game's window: nonzero when it's dealt with. */
     int  (*key_down)(unsigned key);
+    /* port 0's sticks as the title last read them, 0-255 with 128 in the middle */
+    volatile uint8_t pad_lx, pad_ly, pad_rx, pad_ry;
+    /* nonzero: a file the title opens is treated as missing */
+    int  (*file_hidden)(const char* host_path);
 } ps3_host_options;
 
 extern ps3_host_options g_ps3_host_options;

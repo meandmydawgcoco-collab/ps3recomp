@@ -224,6 +224,8 @@ static void write_be64(uint32_t addr, uint64_t val)
  *
  * r3 = microseconds
  * -----------------------------------------------------------------------*/
+int (*g_usleep_hook)(ppu_context* ctx, uint64_t usec) = NULL;
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
@@ -332,6 +334,12 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       if (_ps > 0 && usec == 1000) { _ps--;
         extern void ppu_log_host_chain(const char*);
         ppu_log_host_chain("usleep1ms"); } }
+
+    /* A title's port can take over a known poll site (a wait on SPU job
+     * progress, say) and sleep until the thing it polls changes. Returns 1 when
+     * it handled the sleep. NULL for every title that does not. */
+    { extern int (*g_usleep_hook)(ppu_context* ctx, uint64_t usec);
+      if (g_usleep_hook && g_usleep_hook(ctx, usec)) return CELL_OK; }
 
 #ifdef _WIN32
     /* Use high-resolution sleep via waitable timer for better precision */

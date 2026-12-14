@@ -477,8 +477,24 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     }
 }
 
+/* A PPU thread sleeping until an SPU writes one 128-byte line (a game's job
+ * progress counters, say) names the line here; every SPU write that covers it
+ * bumps g_ppu_wait_seq and wakes the sleeper (WaitOnAddress on the counter).
+ * 0 = nobody waits. One line at a time: the waiter is the game's main thread. */
+volatile uint32_t g_ppu_wait_line = 0;
+volatile long g_ppu_wait_seq = 0;
+
+void spu_ppu_wait_poke(uint32_t ea, uint32_t size)
+{
+    const uint32_t line = __atomic_load_n(&g_ppu_wait_line, __ATOMIC_RELAXED);
+    if (!line || !size || line < (ea & ~127u) || line > ((ea + size - 1u) & ~127u)) return;
+    __atomic_fetch_add(&g_ppu_wait_seq, 1, __ATOMIC_RELEASE);
+    WakeByAddressAll((void*)&g_ppu_wait_seq);
+}
+
 void spu_coh_notify_write(uint32_t ea)
 {
+    spu_ppu_wait_poke(ea & ~127u, 128u);
     uint32_t line = ea & ~127u;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();

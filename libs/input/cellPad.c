@@ -1197,6 +1197,10 @@ skip_inject: ;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
+    if (port_no == 0) {
+        g_ps3_host_options.pad_lx = (uint8_t)hs->analog_lx; g_ps3_host_options.pad_ly = (uint8_t)hs->analog_ly;
+        g_ps3_host_options.pad_rx = (uint8_t)hs->analog_rx; g_ps3_host_options.pad_ry = (uint8_t)hs->analog_ry;
+    }
 
     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
     if (setting & CELL_PAD_SETTING_PRESS_ON) {

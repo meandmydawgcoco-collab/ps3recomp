@@ -5183,6 +5183,7 @@ static void vk_eng_rescale(void)
         done++;
     }
     s_eng_s4 = want;
+    fprintf(stderr, "[vk] drawing at %u%%: a 1280x720 picture is %ux%u\n", want * 25u, vk_rs(1280, want), vk_rs(720, want));
     s_vk.out_w = vk_rs(s_vk.width, want); s_vk.out_h = vk_rs(s_vk.height, want);
     pthread_mutex_unlock(&s_vk.present_mu);
     VK_LOG("engine: drawing at %ux%u (%u targets remade, %u left)\n", s_vk.out_w, s_vk.out_h, done, kept);

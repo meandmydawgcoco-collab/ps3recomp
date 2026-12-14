@@ -7,6 +7,7 @@
 #include "../memory/vm.h"
 #include "../platform/ps3_dev_flash.h"
 #include "../memory/vm_watch_hooks.h"
+#include "../../include/ps3emu/host_options.h"
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -481,6 +482,11 @@ int64_t sys_fs_open(ppu_context* ctx)
             return (int64_t)(int32_t)CELL_EEXIST;
     }
 
+    /* the title's own option to leave a file out (an opening film), as if it weren't there */
+    if (g_ps3_host_options.file_hidden && !(flags & CELL_FS_O_CREAT) && g_ps3_host_options.file_hidden(host_path)) {
+        fprintf(stderr, "[sys_fs] open -> left out: %s\n", host_path);
+        return (int64_t)(int32_t)CELL_ENOENT;
+    }
     FILE* fp = fopen(host_path, mode);
     const int open_errno = errno;
 

@@ -274,6 +274,11 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
     out->fileType = vm_read32(set_ea + 8);
     memcpy(out->secureFileId, vm_base + set_ea + 12, 16);
     u32 name = vm_read32(set_ea + 28), buffer = vm_read32(set_ea + 44);
+    if (getenv("PS3_SAVE_KEY_LOG")) {
+        fprintf(stderr, "[cellSaveData] op %u type %u '%s' id ", out->fileOperation, out->fileType, name ? (char*)vm_base + name : "");
+        for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", out->secureFileId[i]);
+        fprintf(stderr, "\n");
+    }
     out->fileName = name ? (char*)vm_base + name : NULL;
     out->fileOffset = vm_read32(set_ea + 32);
     out->fileSize = vm_read32(set_ea + 36);

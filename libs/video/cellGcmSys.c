@@ -1184,6 +1184,26 @@ static volatile u32 s_fifo_back_jumps = 0;
  * what the drain's own overrun recycle looks for; firing that under the
  * callback teleports get to begin and drops the tail the callback is waiting on. */
 static volatile int s_fifo_recycle_waiting = 0;
+/* GCM_RECYCLE_CHASE=1: on a wrap the callback does not wait for the walker to
+ * finish the tail. The title gets the ring from `begin` up to a gap short of
+ * where the walker is (the context's `end` is set there), and more each time it
+ * reaches that, until the walker takes the JUMP back and the rest of the ring is
+ * free. That is all the RSX needs: the bytes about to be overwritten are read.
+ * Waiting for the whole tail deadlocked LittleBigPlanet for 2 s at a time once
+ * acquires block: the tail holds an acquire on a label its SPU job writes, and
+ * the title starts that job only after it has written more commands.
+ * s_chase_ctx is the context while its `end` is lowered; s_chase_end is the
+ * real one. */
+static u32 s_chase_ctx, s_chase_end, s_chase_jumps;
+static int gcm_recycle_chase(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("GCM_RECYCLE_CHASE"); on = e && *e == '1';
+                  if (on) fprintf(stderr, "[gcm] ring wrap: the title follows the walker instead of waiting for the tail\n"); }
+    return on;
+}
+#define GCM_CHASE_GAP 0x1000u      /* kept between the title's end and the walker */
+#define GCM_CHASE_MIN 0x10000u     /* room handed out at a time, at least */
 
 /* Bytes the walker is behind the writer. Linear while put >= get. Once the
  * title's ring wraps, put sits BEHIND get and the backlog is the rest of the
@@ -1196,7 +1216,8 @@ static u32 gcm_fifo_backlog(u32 put, u32 get)
     if (!s_gcm_context_ea) return 0;
     /* In segments the context holds only the current one; the ring is fixed. */
     u32 b = gcm_ea2io(s_seg_size ? s_ring_begin : vm_read32(s_gcm_context_ea + 0x0));
-    u32 e = gcm_ea2io(s_seg_size ? s_ring_end : vm_read32(s_gcm_context_ea + 0x4));
+    u32 e = gcm_ea2io(s_seg_size ? s_ring_end
+                                 : s_chase_ctx ? s_chase_end : vm_read32(s_gcm_context_ea + 0x4));
     if (b == 0xFFFFFFFFu || e == 0xFFFFFFFFu || e <= b) return 0;
     if (get < b || get > e || put < b || put > e) return 0;
     return (e - get) + (put - b);
@@ -2940,7 +2961,19 @@ static void gcm_rsx_process_fifo_unlocked(void)
             static int blk = -1; static unsigned blk_ms;
             if (blk < 0) { const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 0;
                            const char* t = getenv("GCM_SEMA_ACQUIRE_MS"); blk_ms = t ? (unsigned)atoi(t) : 0; }
-            if (blk) {
+            /* GCM_SEMA_ACQUIRE_ONLY=<hex>,<hex>,...: wait for these labels
+             * only. LittleBigPlanet's 0x430/0x440/0x450 are written by the SPU
+             * jobs whose vertices the draws after the acquire read: drawing
+             * before them showed stray grey triangles. Its other labels are
+             * written by something not emulated (0x4E0 never changes), and
+             * waiting for those would only stall. */
+            static u32 only[8]; static int n_only = -1;
+            if (n_only < 0) { n_only = 0; const char* e = getenv("GCM_SEMA_ACQUIRE_ONLY");
+                              while (e && *e && n_only < 8) { char* x; only[n_only++] = (u32)strtoul(e, &x, 16);
+                                                               e = *x == ',' ? x + 1 : NULL; } }
+            int listed = !n_only;
+            for (int i = 0; i < n_only; i++) if (only[i] == s_sema_offset) listed = 1;
+            if (blk && listed) {
                 /* GCM_SEMA_ACQUIRE_MS=<ms>: a bounded wait. The hardware waits
                  * for ever; an emulated producer that never comes (a boot-time
                  * label nobody services yet) would wedge the drain, so after
@@ -3419,6 +3452,32 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     if (s_seg_size && ctx_ea == s_gcm_context_ea) { gcm_fifo_next_segment(ctx_ea); return; }
     u32 begin   = vm_read32(ctx_ea + 0x0);
     u32 current = vm_read32(ctx_ea + 0x8);
+    if (s_chase_ctx && s_chase_ctx == ctx_ea) {
+        /* The title has used the room ahead of the walker: more as it moves,
+         * the whole rest of the ring once it has taken the JUMP back. Bounded
+         * on no progress like the wait below. */
+        int idle = 0;
+        u32 last_get = s_fifo_getoff;
+        for (;;) {
+            if (s_fifo_back_jumps != s_chase_jumps) break;
+            const u32 g = gcm_io2ea(s_fifo_getoff);
+            if (g > current && g - current >= GCM_CHASE_MIN + GCM_CHASE_GAP) {
+                vm_write32(ctx_ea + 0x4, g - GCM_CHASE_GAP);
+                return;
+            }
+            if (idle >= 2000) {
+                static int w; if (PS3_LOG_FIRST(w, 4))
+                    printf("[cellGcmSys] fifo chase: walker stalled at 0x%08X (title at 0x%08X)%c", g, current, 10);
+                break;
+            }
+            Sleep(1);
+            if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; } else idle++;
+        }
+        vm_write32(ctx_ea + 0x4, s_chase_end);
+        s_chase_ctx = 0;
+        s_fifo_recycle_waiting = 0;
+        return;
+    }
     if (current <= begin) return;                       /* nothing to recycle */
 
     if (getenv("CELLMARK_BLINKDBG"))
@@ -3461,6 +3520,18 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      * and giving up after 2 s handed the title megabytes of commands to write
      * over. A walker that has stopped moving still ends the wait after 2 s, and
      * 60 s caps the whole thing. */
+    if (gcm_recycle_chase() && io_begin != 0xFFFFFFFFu && s_fifo_back_jumps == back_jumps0) {
+        const u32 g = gcm_io2ea(s_fifo_getoff);
+        if (g > begin && g - begin >= GCM_CHASE_MIN + GCM_CHASE_GAP && g <= current) {
+            s_chase_ctx = ctx_ea;
+            s_chase_end = vm_read32(ctx_ea + 0x4);
+            s_chase_jumps = back_jumps0;
+            s_fifo_recycle_waiting = 1;                  /* the drain's own recycle keeps off */
+            vm_write32(ctx_ea + 0x4, g - GCM_CHASE_GAP);
+            vm_write32(ctx_ea + 0x8, begin);
+            return;
+        }
+    }
     int spins = 0, idle = 0;
     u32 last_get = s_fifo_getoff;
     s_fifo_recycle_waiting = 1;
