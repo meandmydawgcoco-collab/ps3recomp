@@ -30,6 +30,48 @@
  * frame rate, and a wall-clock schedule then presses START on the logos; a
  * flip schedule replays the same screens however slow the run is. */
 extern u32 cellGcm_flip_request_count(void);
+/* XPAD_FILE=<path>: test input at the host controller's level, before the port's own
+ * mapping and the port's menu see it (what a real Xbox pad's wButtons would say).
+ * Each line the file holds is "<delay ms> <XInput button mask> <hold ms>", timed from
+ * when the file is read; the file is emptied once read. Lets a test press, say, View
+ * and then Menu 60 ms apart, which PAD_FILE (PS3 buttons, after the mapping) cannot. */
+unsigned ps3_test_xbuttons(void)
+{
+    static int on = -1; static char path[512];
+    static struct { unsigned long long from, to; unsigned mask; } ev[32]; static int n;
+    if (on < 0) { const char* e = getenv("XPAD_FILE"); on = e && *e;
+                  if (on) { strncpy(path, e, sizeof path - 1); path[sizeof path - 1] = 0; } }
+    if (!on) return 0;
+    const unsigned long long now = GetTickCount64();
+    static unsigned long long looked;
+    if (now - looked >= 20) {
+        looked = now;
+        FILE* f = fopen(path, "rb");
+        if (f) {
+            char line[128]; int got = 0;
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long d = 0, h = 0; unsigned m = 0;
+                if (sscanf(line, "%llu %i %llu", &d, (int*)&m, &h) == 3 && n < 32) {
+                    ev[n].from = now + d; ev[n].to = now + d + h; ev[n].mask = m; n++; got = 1;
+                    printf("[cellPad] XPAD_FILE: 0x%04X at +%llu ms for %llu ms\n", m, d, h); fflush(stdout);
+                }
+            }
+            fclose(f);
+            if (got) { FILE* w = fopen(path, "wb"); if (w) fclose(w); }
+        }
+    }
+    unsigned b = 0;
+    for (int i = 0; i < n; i++) {
+        if (now >= ev[i].to) { ev[i] = ev[--n]; i--; continue; }
+        if (now >= ev[i].from) b |= ev[i].mask;
+    }
+    return b;
+}
+
+/* PAD_FILE's optional left-stick hold (set where the file is read, used with the sticks) */
+static int s_pf_stick, s_pf_held;
+static unsigned char s_pf_lx = 128, s_pf_ly = 128;
+
 static double pad_clock(unsigned long long t0_ms)
 {
     static int flips = -1;
@@ -841,6 +883,9 @@ static void pad_poll_backend(void)
     pad_poll_sdl2();
 #endif
     if (g_ps3_host_options.pad_map) {
+        {   const unsigned fb = ps3_test_xbuttons();
+            if (fb) { if (!s_host_raw[0].connected) s_host_raw[0] = (ps3_host_pad){ 1, 0, 0, 0, 0, 0, 0, 0 };
+                      s_host_raw[0].buttons |= (u16)fb; } }
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
             if (i && !s_host_raw[i].connected) continue;
             ps3_pad_report r = { 1, 0, 128, 128, 128, 128, 0, 0 };
@@ -1128,14 +1173,18 @@ skip_inject: ;
                   if (fgets(buf, sizeof buf, f)) {
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
-                      int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                      int n = (int)strtol(rest, &rest, 0);
+                      int lx = 128, ly = 128;   /* optional: hold the left stick too ("0 90 255 128": right for 90 reports) */
+                      const int stick = sscanf(rest, "%d %d", &lx, &ly) == 2;
+                      if (m || stick) { held_mask = m; held_n = n > 0 ? n : 40;
+                               s_pf_stick = stick; s_pf_lx = (unsigned char)lx; s_pf_ly = (unsigned char)ly;
+                               printf("[cellPad] PAD_FILE press 0x%04X%s\n", m, stick ? " with the left stick" : ""); fflush(stdout); }
                   }
                   fclose(f);
                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
               }
           }
+          s_pf_held = held_n;
           if (held_n > 0) {
               if (data->len > 0) held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
@@ -1160,6 +1209,7 @@ skip_inject: ;
                  sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
                  s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
                  s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
+      if (s_pf_stick && s_pf_held > 0 && port_no == 0) { hs->analog_lx = s_pf_lx; hs->analog_ly = s_pf_ly; hs->connected = 1; }
       if (s_st && pad_clock(s_t0) >= s_from && pad_clock(s_t0) < s_until) { hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
                   hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
                   hs->connected = 1; }
