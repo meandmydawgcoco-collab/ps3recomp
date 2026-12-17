@@ -105,6 +105,7 @@ static double pad_clock(unsigned long long t0_ms)
    * so on a stock Windows 10/11 the exe did not start (0xC0000135). The DLL is
    * loaded at run time instead, see pad_xinput_load(). */
   #include <xinput.h>
+  #include "pad_sony_win.h"   /* DualShock 4 / DualSense straight from HID, into the slots XInput leaves */
 #endif
 
 #if PAD_BACKEND_SDL2
@@ -492,26 +493,31 @@ static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
 static void pad_poll_xinput(void)
 {
     const unsigned long long now = pad_now_ms();
+    int sony_n = 0;   /* Sony pads given a slot so far this poll */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        XINPUT_STATE state;
+        memset(&state, 0, sizeof(state));
         if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
+            if (sony_get(sony_n, &state)) { sony_n++; goto have; }
+            pad_host_release(&s_host_state[i]);
             s_host_state[i].connected = 0;
             s_host_raw[i].connected = 0;
             continue;
         }
-        XINPUT_STATE state;
-        memset(&state, 0, sizeof(state));
 
         DWORD result = p_xi_get_state ? p_xi_get_state((DWORD)i, &state)
                                       : ERROR_DEVICE_NOT_CONNECTED;
         if (result != ERROR_SUCCESS) {
-            pad_host_release(&s_host_state[i]);
-            memset(&s_host_raw[i], 0, sizeof s_host_raw[i]);
             s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
                                  + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
+            if (sony_get(sony_n, &state)) { sony_n++; goto have; }
+            pad_host_release(&s_host_state[i]);
+            memset(&s_host_raw[i], 0, sizeof s_host_raw[i]);
             continue;
         }
         s_pad_empty_until[i] = 0;
 
+    have:
         s_host_state[i].connected = 1;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
         s_host_raw[i] = (ps3_host_pad){ 1, gp->wButtons, gp->bLeftTrigger, gp->bRightTrigger,
@@ -569,6 +575,7 @@ static void pad_init_backend(void)
 {
     /* XInput needs no explicit init, only the run-time load of the DLL */
     pad_xinput_load();
+    sony_start();
 }
 
 static void pad_shutdown_backend(void)
@@ -576,7 +583,14 @@ static void pad_shutdown_backend(void)
     /* XInput needs no explicit shutdown */
 }
 
+/* 1 when a DualShock 4 or DualSense is plugged in (pad_sony_win.h): a port's menu names PlayStation buttons */
+int ps3_pad_playstation(void) { return sony_any(); }
+
 #endif /* PAD_BACKEND_XINPUT */
+
+#if !PAD_BACKEND_XINPUT
+int ps3_pad_playstation(void) { return 0; }   /* SDL names the pad itself */
+#endif
 
 /* ---------------------------------------------------------------------------
  * SDL2 backend
