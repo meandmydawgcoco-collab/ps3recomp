@@ -629,6 +629,10 @@ static void pad_shutdown_backend(void)
 /* 1 when a DualShock 4 or DualSense is plugged in (pad_sony_win.h): a port's menu names PlayStation buttons */
 int ps3_pad_playstation(void) { return sony_any(); }
 
+/* the n-th DualShock 4 or DualSense read straight from HID (0 first), as an Xbox pad's state: a port's own menu
+ * reads these beside XInput, which doesn't see them without DS4Windows. 0 when there are fewer. */
+int ps3_pad_sony_state(int n, XINPUT_STATE* out) { return sony_get(n, out); }
+
 #endif /* PAD_BACKEND_XINPUT */
 
 #if !PAD_BACKEND_XINPUT
