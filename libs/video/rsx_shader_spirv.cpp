@@ -103,6 +103,30 @@ bool lower_point_coord(std::vector<unsigned int>& spv)
     return false;
 }
 
+/* Marks the vertex stage's Position output Invariant. Two pipelines that draw
+ * the same geometry (a wall, and the sticker or photo on it) must get the very
+ * same depth, as on the PS3; without it a driver may fuse a*b+c differently in
+ * each shader (NVIDIA does), and the depth test flips pixel by pixel, frame by
+ * frame: blinking textures (LittleBigRecomp #4). HLSL has no syntax for it. */
+static void mark_position_invariant(std::vector<unsigned int>& spv)
+{
+    if (spv.size() < 5) return;
+    std::vector<unsigned int> out(spv.begin(), spv.begin() + 5);
+    out.reserve(spv.size() + 8);
+    for (size_t i = 5; i < spv.size();) {
+        const unsigned int n = spv[i] >> 16, op = spv[i] & 65535u;
+        if (!n || i + n > spv.size()) return;                   /* malformed: left as is */
+        out.insert(out.end(), spv.begin() + i, spv.begin() + i + n);
+        if (op == 71u && n == 4 && spv[i + 2] == 11u && spv[i + 3] == 0u) {         /* OpDecorate %v BuiltIn Position */
+            out.push_back((3u << 16) | 71u); out.push_back(spv[i + 1]); out.push_back(18u);   /* Invariant */
+        } else if (op == 72u && n == 5 && spv[i + 3] == 11u && spv[i + 4] == 0u) {  /* OpMemberDecorate %s m BuiltIn Position */
+            out.push_back((4u << 16) | 72u); out.push_back(spv[i + 1]); out.push_back(spv[i + 2]); out.push_back(18u);
+        }
+        i += n;
+    }
+    spv.swap(out);
+}
+
 int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
               char* log, u32 log_size)
 {
@@ -162,6 +186,7 @@ int translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv,
         put_log(log, log_size, "PointCoord lowering", "reserved Input not found");
         return -1;
     }
+    if (stage == RSX_SHADER_STAGE_VERTEX) mark_position_invariant(spirv);
     return 0;
 }
 
