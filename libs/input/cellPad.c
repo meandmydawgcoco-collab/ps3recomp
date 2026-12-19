@@ -119,7 +119,8 @@ static double pad_clock(unsigned long long t0_ms)
 #define PAD_MAX_HOST_PORTS  4  /* XInput supports max 4; SDL may support more */
 
 #include "ps3emu/host_options.h"
-ps3_host_options g_ps3_host_options = { .vsync = 1, .rumble_percent = 100, .volume_percent = 100 };
+ps3_host_options g_ps3_host_options = { .vsync = 1, .rumble_percent = 100, .volume_percent = 100,
+                                       .motion_enabled = 1, .motion_sensitivity = 100 };
 static ps3_host_pad s_host_raw[PAD_MAX_HOST_PORTS];
 
 typedef struct {
@@ -142,6 +143,8 @@ typedef struct {
     u8   press_square;
     u8   press_l1;
     u8   press_r1;
+    int  sensor_valid;
+    u16  sensor_x, sensor_y, sensor_z, sensor_g;
 } PadHostState;
 
 static int           s_pad_initialized = 0;
@@ -490,15 +493,32 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
 #define PAD_EMPTY_RECHECK_MS 1000
 static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
 
+static u16 pad_sensor_clamp(int value)
+{
+    if (value < 0) return 0;
+    if (value > 1023) return 1023;
+    return (u16)value;
+}
+
+static u16 pad_sensor_smooth(u16 current, int target, int center)
+{
+    if (target >= center - 4 && target <= center + 4) target = center;
+    const int delta = target - (int)current;
+    if (delta > 1) return pad_sensor_clamp((int)current + (delta + 2) / 4);
+    if (delta < -1) return pad_sensor_clamp((int)current - (-delta + 2) / 4);
+    return current;
+}
+
 static void pad_poll_xinput(void)
 {
     const unsigned long long now = pad_now_ms();
     int sony_n = 0;   /* Sony pads given a slot so far this poll */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        int sony_for_slot = -1;
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
         if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
-            if (sony_get(sony_n, &state)) { sony_n++; goto have; }
+            if (sony_get(sony_n, &state)) { sony_for_slot = sony_n++; goto have; }
             pad_host_release(&s_host_state[i]);
             s_host_state[i].connected = 0;
             s_host_raw[i].connected = 0;
@@ -510,7 +530,7 @@ static void pad_poll_xinput(void)
         if (result != ERROR_SUCCESS) {
             s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
                                  + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
-            if (sony_get(sony_n, &state)) { sony_n++; goto have; }
+            if (sony_get(sony_n, &state)) { sony_for_slot = sony_n++; goto have; }
             pad_host_release(&s_host_state[i]);
             memset(&s_host_raw[i], 0, sizeof s_host_raw[i]);
             continue;
@@ -519,6 +539,29 @@ static void pad_poll_xinput(void)
 
     have:
         s_host_state[i].connected = 1;
+        s_host_state[i].sensor_x = 512; s_host_state[i].sensor_y = 399;
+        s_host_state[i].sensor_z = 512; s_host_state[i].sensor_g = 512;
+        s_host_state[i].sensor_valid = 1;
+        if (g_ps3_host_options.motion_enabled) {
+            int m[6];
+            /* Steam Input or another XInput wrapper can occupy the pad slot while
+             * the same DualSense still supplies motion through its native HID path. */
+            const int motion_index = sony_for_slot >= 0 ? sony_for_slot : 0;
+            if (sony_get_motion(motion_index, m)) {
+                const int scale = g_ps3_host_options.motion_sensitivity;
+                /* DualSense accelerometer scale is 8192 counts per g. Sixaxis
+                 * data uses 113 counts per g around 512, with its resting Y at 399. */
+                const int denom = 8192 * 100;
+                const int target_x = 512 + (m[3] * 113 * scale) / denom;
+                const int target_y = 399 - (m[4] * 113 * scale) / denom;
+                const int target_z = 512 + (m[5] * 113 * scale) / denom;
+                const int target_g = 512 + (m[2] * scale) / 64;
+                s_host_state[i].sensor_x = pad_sensor_smooth(s_host_state[i].sensor_x, target_x, 512);
+                s_host_state[i].sensor_y = pad_sensor_smooth(s_host_state[i].sensor_y, target_y, 399);
+                s_host_state[i].sensor_z = pad_sensor_smooth(s_host_state[i].sensor_z, target_z, 512);
+                s_host_state[i].sensor_g = pad_sensor_smooth(s_host_state[i].sensor_g, target_g, 512);
+            }
+        }
         XINPUT_GAMEPAD* gp = &state.Gamepad;
         s_host_raw[i] = (ps3_host_pad){ 1, gp->wButtons, gp->bLeftTrigger, gp->bRightTrigger,
                                         gp->sThumbLX, gp->sThumbLY, gp->sThumbRX, gp->sThumbRY };
@@ -905,12 +948,20 @@ static void pad_poll_backend(void)
             ps3_pad_report r = { 1, 0, 128, 128, 128, 128, 0, 0 };
             g_ps3_host_options.pad_map(i, &s_host_raw[i], &r);
             PadHostState* hs = &s_host_state[i];
+            /* The button/stick remapper clears its output. Keep the independent
+             * DualSense IMU values gathered by the native HID backend. */
+            const int sensor_valid = hs->sensor_valid;
+            const u16 sensor_x = hs->sensor_x, sensor_y = hs->sensor_y;
+            const u16 sensor_z = hs->sensor_z, sensor_g = hs->sensor_g;
             pad_host_release(hs);
             hs->connected = r.connected;
             hs->buttons   = r.buttons;
             hs->analog_lx = r.lx; hs->analog_ly = r.ly;
             hs->analog_rx = r.rx; hs->analog_ry = r.ry;
             hs->trigger_l2 = r.l2; hs->trigger_r2 = r.r2;
+            hs->sensor_valid = sensor_valid;
+            hs->sensor_x = sensor_x; hs->sensor_y = sensor_y;
+            hs->sensor_z = sensor_z; hs->sensor_g = sensor_g;
         }
     } else if (!s_host_state[0].connected) pad_poll_keyboard();
     pad_track_assign();
@@ -1063,6 +1114,8 @@ skip_inject: ;
     {
     PadHostState* hs = &s_host_state[port_no];
     u32 setting = s_port_setting[port_no];
+    if (g_ps3_host_options.motion_enabled && port_no == 0)
+        setting |= CELL_PAD_SETTING_SENSOR_ON;
 
     /* Determine data length based on port settings */
     s32 len = CELL_PAD_LEN_CHANGE_DEFAULT;
@@ -1306,10 +1359,10 @@ skip_inject: ;
     /* Sensor data (only meaningful if SENSOR_ON) */
     if (setting & CELL_PAD_SETTING_SENSOR_ON) {
         /* Default sensor values: accelerometer at rest (512 = 1g center) */
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = 512;
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = hs->sensor_valid ? hs->sensor_x : 512;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = hs->sensor_valid ? hs->sensor_y : 399;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = hs->sensor_valid ? hs->sensor_z : 512;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = hs->sensor_valid ? hs->sensor_g : 512;
     }
     }  /* end connected block */
 
