@@ -443,6 +443,14 @@ typedef struct spu_context {
     /* Which piece of a merged lifted function to start at (tools/spu_locals.py
      * of a title): written by the piece's own entry point, read at once. */
     uint32_t comp_entry;
+#if defined(LBP_PS5)
+    /* The PS5 build has only emulated thread-locals (a library call per access), so the pending
+     * transfer and the recent-pc ring live here instead: every lifted function and runtime user
+     * has the context in hand as ctx. See the macros after g_spu_trampoline_fn below. */
+    void (*tramp_fn)(struct spu_context*);
+    uint32_t pch[8];
+    unsigned pch_n;
+#endif
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -933,6 +941,12 @@ extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
  * trampoline hop, which is the one that actually precedes a bad branch. */
 extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
 extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+#if defined(LBP_PS5)
+/* per context instead of per thread (see tramp_fn in spu_context): `ctx` must be the running SPU */
+#define g_spu_trampoline_fn ((ctx)->tramp_fn)
+#define g_spu_pch ((ctx)->pch)
+#define g_spu_pch_n ((ctx)->pch_n)
+#endif
 
 /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
 void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */

@@ -44,8 +44,33 @@ static inline void ps3_thread_name(const char* fmt, ...)
     set_desc(GetCurrentThread(), w);
 }
 #else
+#ifdef LBP_PS5
+#include <pthread.h>
+#include <pthread_np.h>
+#include <time.h>
+/* each named thread's CPU clock, for the heartbeat's busiest-threads line (ps5/lbp_entry.c keeps the table): a clock
+ * id names the thread by its number, so reading one whose thread has ended fails instead of touching freed memory */
+#ifdef __cplusplus
+extern "C" {
+#endif
+void lbp_ps5_thread_clock(clockid_t clock, const char* name);
+#ifdef __cplusplus
+}
+#endif
+#endif
 static inline void ps3_thread_name(const char* fmt, ...)
 {
+#ifdef LBP_PS5
+    char s[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s, sizeof s, fmt, ap);
+    va_end(ap);
+    pthread_set_name_np(pthread_self(), s);
+    clockid_t clock;
+    if (pthread_getcpuclockid(pthread_self(), &clock) == 0) lbp_ps5_thread_clock(clock, s);
+    if (ps3_trace_on()) ps3_trace_thread_name(s);
+#else
     if (!ps3_trace_on()) return;
     char s[64];
     va_list ap;
@@ -53,6 +78,7 @@ static inline void ps3_thread_name(const char* fmt, ...)
     vsnprintf(s, sizeof s, fmt, ap);
     va_end(ap);
     ps3_trace_thread_name(s);
+#endif
 }
 #endif
 

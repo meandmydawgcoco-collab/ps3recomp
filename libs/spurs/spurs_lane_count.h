@@ -4,7 +4,10 @@
 
 #include <stdint.h>
 
-#define SPURS_LANES_MAX 6u
+/* 8: what the SPURS structures hold (CELL_SPURS_MAX_SPU). A PS3 gives a game
+ * at most 6 SPUs, but a host with cores to spare can run more lanes of the
+ * same instance (LittleBigPlanet on PS5 asks for 5 and is held back by them). */
+#define SPURS_LANES_MAX 8u
 
 /* Return the selected count, or the requested count for an invalid setting. */
 static inline uint32_t spurs_lane_count(uint32_t requested, const char* setting)

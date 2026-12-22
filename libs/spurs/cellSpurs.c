@@ -487,7 +487,7 @@ static struct SpursInst {
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
     HANDLE coordinator;
-    struct SpursPmSlot slots[6];
+    struct SpursPmSlot slots[SPURS_LANES_MAX];
     u8 active[SPURS_MAX_WID], idle[SPURS_MAX_WID];
     u8 is2;   /* CellSpurs2: 32 workloads */
     u32 cursor, pass_no;
@@ -2138,7 +2138,7 @@ static CONDITION_VARIABLE* spurs_worker_cv(struct SpursInst* si, struct SpursPmS
 static void spurs_wake_all(struct SpursInst* si)
 {
     WakeAllConditionVariable(&si->wake);
-    for (u32 sn = 0; sn < si->nspus && sn < 6u; sn++) WakeAllConditionVariable(&si->slots[sn].wake);
+    for (u32 sn = 0; sn < si->nspus && sn < SPURS_LANES_MAX; sn++) WakeAllConditionVariable(&si->slots[sn].wake);
 }
 
 static DWORD WINAPI spurs_pm_worker(LPVOID p)

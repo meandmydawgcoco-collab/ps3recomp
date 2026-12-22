@@ -234,10 +234,13 @@ static void sleep_ms(int ms)
 }
 
 /* MSG_DONTWAIT on a blocking socket. Winsock has no such flag, so both
- * platforms ask poll whether the call would block instead of passing it on. */
+ * platforms ask poll whether the call would block instead of passing it on.
+ * A socket made non-blocking (SO_NBIO) is asked too: the PS5's C library
+ * takes O_NONBLOCK on a socket without acting on it, so a receive the title
+ * expects to return at once waited forever (LittleBigPlanet's P2P socket). */
 static int would_block(int32_t s, int32_t flags, short ev)
 {
-    if (!(flags & SYS_NET_MSG_DONTWAIT) || s_sockets[s].nonblocking) return 0;
+    if (!(flags & SYS_NET_MSG_DONTWAIT) && !s_sockets[s].nonblocking) return 0;
     host_pollfd p;
     p.fd = s_sockets[s].host_fd;
     p.events = ev;

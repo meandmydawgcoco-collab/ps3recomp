@@ -3451,7 +3451,11 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Milestone: which lv2 calls this title makes, in first-occurrence order.
      * Formatting the key each time is noise next to the profiler stamp below,
      * which resolves a host return address to a guest function. */
+#if !defined(LBP_PS5)
+    /* (Not on PS5: this and the profiler stamp below cost ~4% of LBP's main
+     * thread there, on every syscall, for diagnostics the PS5 build never reads.) */
     ps3_msf("sys:%u", (unsigned)num);
+#endif
 
     /* Which lv2 syscall each guest thread is currently INSIDE, by thread_id.
      * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
@@ -3475,7 +3479,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
+#if !defined(LBP_PS5)
     ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+#endif
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */

@@ -64,6 +64,8 @@
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#elif defined(__FreeBSD__)
+#  define PS3_SUSPEND_SIGNAL SIGUSR2
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -777,6 +779,18 @@ static void ctx_from_uc(CONTEXT* c, const ucontext_t* uc)
     c->Rip = (ULONGLONG)g[REG_RIP]; c->Rsp = (ULONGLONG)g[REG_RSP];
     c->Rbp = (ULONGLONG)g[REG_RBP];
     c->EFlags = (DWORD)g[REG_EFL];
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    const mcontext_t* g = &uc->uc_mcontext;
+    c->Rax = (ULONGLONG)g->mc_rax; c->Rbx = (ULONGLONG)g->mc_rbx;
+    c->Rcx = (ULONGLONG)g->mc_rcx; c->Rdx = (ULONGLONG)g->mc_rdx;
+    c->Rsi = (ULONGLONG)g->mc_rsi; c->Rdi = (ULONGLONG)g->mc_rdi;
+    c->R8  = (ULONGLONG)g->mc_r8;  c->R9  = (ULONGLONG)g->mc_r9;
+    c->R10 = (ULONGLONG)g->mc_r10; c->R11 = (ULONGLONG)g->mc_r11;
+    c->R12 = (ULONGLONG)g->mc_r12; c->R13 = (ULONGLONG)g->mc_r13;
+    c->R14 = (ULONGLONG)g->mc_r14; c->R15 = (ULONGLONG)g->mc_r15;
+    c->Rip = (ULONGLONG)g->mc_rip; c->Rsp = (ULONGLONG)g->mc_rsp;
+    c->Rbp = (ULONGLONG)g->mc_rbp;
+    c->EFlags = (DWORD)g->mc_rflags;
 #elif defined(__linux__) && defined(__aarch64__)
     for (int i = 0; i < 29; i++) c->X[i] = uc->uc_mcontext.regs[i];
     c->Fp   = uc->uc_mcontext.regs[29];
@@ -810,6 +824,19 @@ static void ctx_to_uc(ucontext_t* uc, const CONTEXT* c, int all)
     g[REG_R14] = (greg_t)c->R14; g[REG_R15] = (greg_t)c->R15;
     g[REG_RBP] = (greg_t)c->Rbp;
     g[REG_EFL] = (greg_t)c->EFlags;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    mcontext_t* g = &uc->uc_mcontext;
+    g->mc_rip = (register_t)c->Rip; g->mc_rsp = (register_t)c->Rsp;
+    if (!all) return;
+    g->mc_rax = (register_t)c->Rax; g->mc_rbx = (register_t)c->Rbx;
+    g->mc_rcx = (register_t)c->Rcx; g->mc_rdx = (register_t)c->Rdx;
+    g->mc_rsi = (register_t)c->Rsi; g->mc_rdi = (register_t)c->Rdi;
+    g->mc_r8  = (register_t)c->R8;  g->mc_r9  = (register_t)c->R9;
+    g->mc_r10 = (register_t)c->R10; g->mc_r11 = (register_t)c->R11;
+    g->mc_r12 = (register_t)c->R12; g->mc_r13 = (register_t)c->R13;
+    g->mc_r14 = (register_t)c->R14; g->mc_r15 = (register_t)c->R15;
+    g->mc_rbp = (register_t)c->Rbp;
+    g->mc_rflags = (register_t)c->EFlags;
 #elif defined(__linux__) && defined(__aarch64__)
     uc->uc_mcontext.pc = c->Pc;
     uc->uc_mcontext.sp = c->Sp;
@@ -1877,6 +1904,8 @@ static int fault_is_write(const ucontext_t* uc)
     return (uc->uc_mcontext->__es.__err & 2u) != 0;
 #elif defined(__linux__) && defined(__x86_64__)
     return ((unsigned long long)uc->uc_mcontext.gregs[REG_ERR] & 2ull) != 0;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    return ((unsigned long long)uc->uc_mcontext.mc_err & 2ull) != 0;
 #else
     (void)uc;
     return 0;

@@ -78,6 +78,12 @@ int  rsx_vulkan_backend_pump_messages(void);
  * by _present_finish(). */
 void rsx_vulkan_backend_present(void);
 
+/* A picture of the port's own (a menu, a frame counter) shown over every presented frame: w*h premultiplied
+ * 0xAARRGGBB pixels at x, y in screen pixels, copied. NULL takes it away. Needs the window. */
+void rsx_vulkan_backend_set_overlay(const uint32_t* bgra, int x, int y, int w, int h);
+/* the screen's size in pixels, 0 x 0 before the window has a swapchain */
+void rsx_vulkan_backend_overlay_screen(int* w, int* h);
+
 /* The same present in two halves, for a host that presents on a thread of its
  * own beside the FIFO walker.
  *

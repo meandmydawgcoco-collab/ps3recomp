@@ -615,6 +615,18 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          * overcommit policy, a low RLIMIT_AS) gets the thread anyway on the
          * default stack. A shallow guest thread runs fine there, and a deep
          * one crashing beats not starting at all. */
+        /* The PS5 refuses 256 MB (EAGAIN) but gives tens of MB: step down
+         * before the default, which is far too small for deep call chains. */
+        for (size_t mb = 64; rc != 0 && mb >= 1; mb /= 2) {
+            pthread_attr_init(&attr);
+            if (pthread_attr_setstacksize(&attr, mb << 20) == 0) {
+                rc = pthread_create(&t->host_thread, &attr, ppu_host_thread_proc, t);
+                if (rc == 0)
+                    fprintf(stderr, "[SYS] tid=%llu: %zu MB host stack\n",
+                            (unsigned long long)thread_id, mb);
+            }
+            pthread_attr_destroy(&attr);
+        }
         if (rc != 0) {
             fprintf(stderr, "[SYS] tid=%llu: no %zu MB host stack (%d), "
                             "falling back to the default\n",

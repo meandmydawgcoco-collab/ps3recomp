@@ -324,6 +324,14 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_metal_backend_init
 #  define rsx_backend_present rsx_metal_backend_present
 #  define rsx_backend_pump    rsx_metal_backend_pump_messages
+#elif defined(LBP_PS5) && defined(PS3RECOMP_RSX_VULKAN)
+/* the PS5: Vulkan (PS5_Vulkan's RADV) */
+extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_vulkan_backend_present(void);
+extern "C" int  rsx_vulkan_backend_pump_messages(void);
+#  define rsx_backend_init    rsx_vulkan_backend_init
+#  define rsx_backend_present rsx_vulkan_backend_present
+#  define rsx_backend_pump    rsx_vulkan_backend_pump_messages
 #else
 extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_null_backend_present(void);
@@ -1070,6 +1078,9 @@ static DWORD WINAPI hang_watchdog(LPVOID)
  * and the thread crashes. Size to include the stack region: ~3.75 GB, lazily
  * committed by the OS (only touched pages are backed). */
 #define VM_SIZE    0x100010000ull /* full 32-bit guest space + 64K guard (top-edge reads), demand-committed */
+#ifdef LBP_PS5
+extern "C" void* lbp_ps5_guest_memory(size_t size);   /* ps5/lbp_entry.c */
+#endif
 #define STACK_TOP  0x0FF00000u   /* main-thread stack, below the 0x10000000 segment */
 
 #ifdef _WIN32
@@ -1207,11 +1218,16 @@ int main(int argc, char** argv)
      * 3.5 GB calloc left 0xE0000000+ (RSX reports at 0xFEEDxxxx, among others)
      * pointing past the allocation into live host memory, which the guest then
      * silently corrupted. */
+#ifdef LBP_PS5
+    /* the PS5 gives an app no such reservation: the space is its direct memory, mapped whole and zeroed */
+    vm_base = (uint8_t*)lbp_ps5_guest_memory(VM_SIZE);
+#else
     {
         void* m = mmap(NULL, VM_SIZE, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         vm_base = (m == MAP_FAILED) ? nullptr : (uint8_t*)m;
     }
+#endif
     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
 #endif
     if (!vm_base) { printf("vm alloc failed\n"); return 1; }

@@ -742,6 +742,7 @@ static void pad_poll_sdl2(void)
         SDL_GameController* gc = s_sdl_controllers[i];
         if (!gc) {
             pad_host_release(&s_host_state[i]);
+            memset(&s_host_raw[i], 0, sizeof s_host_raw[i]);
             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
             continue;
         }
@@ -797,6 +798,25 @@ static void pad_poll_sdl2(void)
         s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
         s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
         s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+
+        /* The same pad as XInput reports it (host_options.h), for a port's own layout (pad_map). */
+        static const struct { SDL_GameControllerButton b; uint16_t x; } k_xinput[] = {
+            { SDL_CONTROLLER_BUTTON_DPAD_UP, 0x0001 }, { SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x0002 },
+            { SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x0004 }, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x0008 },
+            { SDL_CONTROLLER_BUTTON_START, 0x0010 }, { SDL_CONTROLLER_BUTTON_BACK, 0x0020 },
+            { SDL_CONTROLLER_BUTTON_LEFTSTICK, 0x0040 }, { SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0x0080 },
+            { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x0100 }, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x0200 },
+            { SDL_CONTROLLER_BUTTON_A, 0x1000 }, { SDL_CONTROLLER_BUTTON_B, 0x2000 },
+            { SDL_CONTROLLER_BUTTON_X, 0x4000 }, { SDL_CONTROLLER_BUTTON_Y, 0x8000 },
+        };
+        uint16_t xb = 0;
+        for (size_t k = 0; k < sizeof k_xinput / sizeof k_xinput[0]; k++)
+            if (SDL_GameControllerGetButton(gc, k_xinput[k].b)) xb |= k_xinput[k].x;
+        const int ly = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY);
+        const int ry = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY);
+        s_host_raw[i] = (ps3_host_pad){ 1, xb, (uint8_t)(lt * 255 / 32767), (uint8_t)(rt * 255 / 32767),
+            SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX), (int16_t)(ly == -32768 ? 32767 : -ly),
+            SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX), (int16_t)(ry == -32768 ? 32767 : -ry) };
     }
 }
 

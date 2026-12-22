@@ -40,6 +40,12 @@ typedef union u128_t {
     int8_t   _s8[16];
     float    _f32[4];
     double   _f64[2];
+#if defined(__x86_64__) && !defined(_WIN32)
+    /* Never used. The System V ABI passes a 16-byte union of integers as two 64-bit halves, and the compiler keeps
+     * those halves after inlining: every helper call split a vector into general registers and put it together again
+     * (30% of the SPU time on PS5). A misaligned member makes it pass by reference, as on Windows. */
+    struct __attribute__((packed)) { uint8_t _b; uint64_t _q; } _by_ref;
+#endif
 #ifdef __cplusplus
     /* Convenience: construct zero-initialized */
     u128_t() : _u64{} {}

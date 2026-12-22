@@ -310,6 +310,20 @@ static int vk_load_library(void)
 #undef LOAD_G
     return 0;
 }
+#elif defined(LBP_PS5)
+/* PS5: the driver is linked into the app; there is nothing to load. */
+extern void* lbp_ps5_vulkan_resolver(void);
+static int vk_load_library(void)
+{
+    s_vk.lib = (void*)1;
+    pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)lbp_ps5_vulkan_resolver();
+    if (!pvkGetInstanceProcAddr) { VK_LOG("no Vulkan driver in this app\n"); return -1; }
+#define LOAD_G(name) \
+    if (!(p##name = (PFN_##name)pvkGetInstanceProcAddr(VK_NULL_HANDLE, #name))) \
+        { VK_LOG("missing global function " #name "\n"); return -1; }
+    VK_GLOBAL_FNS(LOAD_G)
+    return 0;
+}
 #else
 static int vk_load_library(void)
 {
@@ -2081,6 +2095,232 @@ static VkPresentModeKHR vk_present_mode(void)
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+/* ---------------------------------------------------------------------------
+ * Overlay: a picture of the port's own (a menu, a frame counter) blended over
+ * every presented frame, for hosts where it cannot be a window of its own.
+ * rsx_vulkan_backend_set_overlay() hands over premultiplied BGRA pixels; each
+ * present that sees new ones copies them up, then draws them over the
+ * swapchain image in a render pass of its own, which also moves the image to
+ * PRESENT_SRC. Without an overlay the present is unchanged.
+ * -------------------------------------------------------------------------*/
+#include "vulkan/rsx_vk_overlay_vert.spv.h"
+#include "vulkan/rsx_vk_overlay_frag.spv.h"
+
+static struct {
+    pthread_mutex_t mu;
+    uint32_t* px;                /* the caller's latest, w*h */
+    int x, y, w, h, shown, dirty;
+    /* GPU side, made on first use */
+    int ready, failed;
+    VkFormat format;             /* the swapchain's */
+    u32 img_w, img_h;
+    vk_image image;
+    vk_buffer stage;
+    VkSampler sampler;
+    VkDescriptorSetLayout dsl;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    VkPipelineLayout layout;
+    VkRenderPass pass;
+    VkPipeline pipe;
+    VkImage fb_image[8];
+    VkImageView fb_view[8];
+    VkFramebuffer fb[8];
+} s_ov = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+void rsx_vulkan_backend_set_overlay(const uint32_t* bgra, int x, int y, int w, int h)
+{
+    pthread_mutex_lock(&s_ov.mu);
+    if (!bgra || w <= 0 || h <= 0) { s_ov.shown = 0; pthread_mutex_unlock(&s_ov.mu); return; }
+    if (!s_ov.px || s_ov.w * s_ov.h < w * h) {
+        free(s_ov.px);
+        s_ov.px = (uint32_t*)malloc((size_t)w * (size_t)h * 4u);
+        if (!s_ov.px) { s_ov.shown = 0; pthread_mutex_unlock(&s_ov.mu); return; }
+    }
+    memcpy(s_ov.px, bgra, (size_t)w * (size_t)h * 4u);
+    s_ov.x = x; s_ov.y = y; s_ov.w = w; s_ov.h = h;
+    s_ov.shown = 1; s_ov.dirty = 1;
+    pthread_mutex_unlock(&s_ov.mu);
+}
+
+void rsx_vulkan_backend_overlay_screen(int* w, int* h)
+{
+    *w = (int)s_vk.sc_extent.width;
+    *h = (int)s_vk.sc_extent.height;
+}
+
+static int vk_overlay_make(void)
+{
+    const u32 w = s_vk.sc_extent.width, h = s_vk.sc_extent.height;
+    if (vk_create_image(&s_ov.image, VK_FORMAT_B8G8R8A8_UNORM, w, h,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+        return -1;
+    if (vk_create_host_buffer(&s_ov.stage, (VkDeviceSize)w * h * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return -1;
+    s_ov.img_w = w; s_ov.img_h = h;
+    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
+    VK_CHECK(pvkCreateSampler(s_vk.device, &sci, NULL, &s_ov.sampler), "vkCreateSampler(overlay)");
+    VkDescriptorSetLayoutBinding bind = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                          VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 1, .pBindings = &bind };
+    VK_CHECK(pvkCreateDescriptorSetLayout(s_vk.device, &dli, NULL, &s_ov.dsl), "overlay set layout");
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+    VK_CHECK(pvkCreateDescriptorPool(s_vk.device, &dpi, NULL, &s_ov.pool), "overlay pool");
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = s_ov.pool, .descriptorSetCount = 1, .pSetLayouts = &s_ov.dsl };
+    VK_CHECK(pvkAllocateDescriptorSets(s_vk.device, &dai, &s_ov.set), "overlay set");
+    VkDescriptorImageInfo dii = { s_ov.sampler, s_ov.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wds = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_ov.set,
+                                 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                 .pImageInfo = &dii };
+    pvkUpdateDescriptorSets(s_vk.device, 1, &wds, 0, NULL);
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 32 };
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                       .setLayoutCount = 1, .pSetLayouts = &s_ov.dsl,
+                                       .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    VK_CHECK(pvkCreatePipelineLayout(s_vk.device, &pli, NULL, &s_ov.layout), "overlay layout");
+    /* the swapchain image arrives as the blit left it and leaves ready to show */
+    VkAttachmentDescription at = { 0, s_ov.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                   VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                   VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
+    VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 .colorAttachmentCount = 1, .pColorAttachments = &ref };
+    VkSubpassDependency dep = { VK_SUBPASS_EXTERNAL, 0,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0 };
+    VkRenderPassCreateInfo rpi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                                   .pAttachments = &at, .subpassCount = 1, .pSubpasses = &sub,
+                                   .dependencyCount = 1, .pDependencies = &dep };
+    VK_CHECK(pvkCreateRenderPass(s_vk.device, &rpi, NULL, &s_ov.pass), "overlay render pass");
+    VkShaderModule vs, fs;
+    if (vk_create_shader(rsx_vk_overlay_vert_spv, sizeof rsx_vk_overlay_vert_spv, &vs)) return -1;
+    if (vk_create_shader(rsx_vk_overlay_frag_spv, sizeof rsx_vk_overlay_frag_spv, &fs)) return -1;
+    VkPipelineShaderStageCreateInfo st[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+          .module = vs, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .module = fs, .pName = "main" } };
+    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
+    VkPipelineViewportStateCreateInfo vps = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                              .viewportCount = 1, .scissorCount = 1 };
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                  .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+                                                  .lineWidth = 1.0f };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState cba = { VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT };
+    VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                               .attachmentCount = 1, .pAttachments = &cba };
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                            .dynamicStateCount = 2, .pDynamicStates = dyn };
+    VkGraphicsPipelineCreateInfo gpi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+        .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
+        .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &ds,
+        .layout = s_ov.layout, .renderPass = s_ov.pass };
+    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gpi, NULL, &s_ov.pipe);
+    pvkDestroyShaderModule(s_vk.device, vs, NULL);
+    pvkDestroyShaderModule(s_vk.device, fs, NULL);
+    if (r != VK_SUCCESS) { VK_LOG("overlay pipeline failed (VkResult %d)\n", (int)r); return -1; }
+    VK_LOG("overlay ready, %ux%u\n", w, h);
+    return 0;
+}
+
+static VkFramebuffer vk_overlay_framebuffer(u32 idx)
+{
+    if (s_ov.fb_image[idx] == s_vk.sc_images[idx] && s_ov.fb[idx]) return s_ov.fb[idx];
+    if (s_ov.fb[idx]) pvkDestroyFramebuffer(s_vk.device, s_ov.fb[idx], NULL);
+    if (s_ov.fb_view[idx]) pvkDestroyImageView(s_vk.device, s_ov.fb_view[idx], NULL);
+    s_ov.fb[idx] = VK_NULL_HANDLE; s_ov.fb_view[idx] = VK_NULL_HANDLE;
+    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s_vk.sc_images[idx],
+                                  .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = s_ov.format,
+                                  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    if (pvkCreateImageView(s_vk.device, &vci, NULL, &s_ov.fb_view[idx]) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkFramebufferCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = s_ov.pass,
+                                    .attachmentCount = 1, .pAttachments = &s_ov.fb_view[idx],
+                                    .width = s_vk.sc_extent.width, .height = s_vk.sc_extent.height, .layers = 1 };
+    if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &s_ov.fb[idx]) != VK_SUCCESS) return VK_NULL_HANDLE;
+    s_ov.fb_image[idx] = s_vk.sc_images[idx];
+    return s_ov.fb[idx];
+}
+
+/* Draws the overlay over swapchain image idx, which the blit left in TRANSFER_DST_OPTIMAL, and leaves it in
+ * PRESENT_SRC. Returns 0 when there is nothing to draw (or it can't be), and the caller moves the image itself. */
+static int vk_overlay_record(VkCommandBuffer cb, u32 idx)
+{
+    if (!s_ov.shown || s_ov.failed || !s_ov.format) return 0;
+    if (s_ov.ready && (s_ov.img_w != s_vk.sc_extent.width || s_ov.img_h != s_vk.sc_extent.height)) {
+        s_ov.failed = 1;    /* a new screen size: kept simple, the overlay stops rather than resizing */
+        VK_LOG("overlay: the screen size changed, overlay off\n");
+        return 0;
+    }
+    if (!s_ov.ready) {
+        if (vk_overlay_make() != 0) { s_ov.failed = 1; VK_LOG("overlay could not be made\n"); return 0; }
+        s_ov.ready = 1;
+    }
+    VkFramebuffer fb = vk_overlay_framebuffer(idx);
+    if (!fb) return 0;
+    pthread_mutex_lock(&s_ov.mu);
+    int x = s_ov.x, y = s_ov.y, w = s_ov.w, h = s_ov.h;
+    if (w > (int)s_ov.img_w) w = (int)s_ov.img_w;
+    if (h > (int)s_ov.img_h) h = (int)s_ov.img_h;
+    const int upload = s_ov.dirty;
+    if (upload) {
+        for (int row = 0; row < h; row++)
+            memcpy((uint8_t*)s_ov.stage.ptr + (size_t)row * (size_t)w * 4u, s_ov.px + (size_t)row * (size_t)s_ov.w,
+                   (size_t)w * 4u);
+        s_ov.dirty = 0;
+    }
+    pthread_mutex_unlock(&s_ov.mu);
+    VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = s_ov.image.img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    static int laid_out;
+    if (upload) {
+        ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = laid_out ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+        VkBufferImageCopy copy = { 0, (u32)w, (u32)h, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 },
+                                   { (u32)w, (u32)h, 1 } };
+        pvkCmdCopyBufferToImage(cb, s_ov.stage.buf, s_ov.image.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &ib);
+        laid_out = 1;
+    } else if (!laid_out) return 0;
+    const float sw = (float)s_vk.sc_extent.width, sh = (float)s_vk.sc_extent.height;
+    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = s_ov.pass,
+                                  .framebuffer = fb, .renderArea = { { 0, 0 }, s_vk.sc_extent } };
+    pvkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_ov.pipe);
+    VkViewport vp = { 0, 0, sw, sh, 0, 1 };
+    VkRect2D sc = { { 0, 0 }, s_vk.sc_extent };
+    pvkCmdSetViewport(cb, 0, 1, &vp);
+    pvkCmdSetScissor(cb, 0, 1, &sc);
+    pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_ov.layout, 0, 1, &s_ov.set, 0, NULL);
+    const float place[8] = { 2.0f * (float)x / sw - 1.0f, 2.0f * (float)y / sh - 1.0f,
+                             2.0f * (float)(x + w) / sw - 1.0f, 2.0f * (float)(y + h) / sh - 1.0f,
+                             (float)w / (float)s_ov.img_w, (float)h / (float)s_ov.img_h, 0, 0 };
+    pvkCmdPushConstants(cb, s_ov.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof place, place);
+    pvkCmdDraw(cb, 4, 1, 0, 0);
+    pvkCmdEndRenderPass(cb);
+    return 1;
+}
+
 static int vk_create_swapchain(void)
 {
     VkSurfaceCapabilitiesKHR caps;
@@ -2144,7 +2384,9 @@ static int vk_create_swapchain(void)
         .surface = s_vk.surface, .minImageCount = count,
         .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
         .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        /* a colour attachment too where it can be, for the overlay (vk_overlay_record) */
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = alpha,
         .presentMode = vk_present_mode(),
@@ -2173,6 +2415,7 @@ static int vk_create_swapchain(void)
 
     s_vk.sc_extent = ext;
     s_vk.sc_count = n;
+    s_ov.format = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? fmt.format : VK_FORMAT_UNDEFINED;
     VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
     return 0;
 }
@@ -2259,6 +2502,7 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     1, &blit, VK_FILTER_LINEAR);
+    if (vk_overlay_record(cb, idx)) return;   /* drawn over it, and moved to PRESENT_SRC by its render pass */
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -5506,7 +5750,9 @@ void rsx_vulkan_backend_shutdown(void)
 #ifdef _WIN32
     if (s_vk.lib) FreeLibrary((HMODULE)s_vk.lib);
 #else
+#ifndef LBP_PS5
     if (s_vk.lib) dlclose(s_vk.lib);
+#endif
 #endif
     free(s_vk.cpu_verts);
     pthread_mutex_destroy(&s_vk.queue_mu);

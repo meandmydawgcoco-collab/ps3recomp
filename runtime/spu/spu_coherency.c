@@ -103,8 +103,33 @@ static inline void spu_lockline_relax(void)
     __builtin_ia32_pause();
 #endif
 }
+#if defined(LBP_PS5)
+/* PS5 test (SPU_LOCKLINE_SPIN=1): a plain test-and-test-and-set lock that never enters the kernel. Waiters
+ * spin with pause and yield their core after ~50 us, so a preempted owner still gets to run. Taken under
+ * the mutex's name so the exclusion is the same: one or the other is used for the whole run. */
+#include <sched.h>
+static int s_ll_spin = -1;
+static volatile int g_ll_flag;
+static inline int spu_lockline_spin(void)
+{
+    if (__builtin_expect(s_ll_spin < 0, 0)) { const char* e = getenv("SPU_LOCKLINE_SPIN"); s_ll_spin = e && e[0] == '1'; }
+    return s_ll_spin;
+}
+#endif
 void spu_lockline_lock(void)
 {
+#if defined(LBP_PS5)
+    if (spu_lockline_spin()) {
+        unsigned spins = 0;
+        while (__atomic_exchange_n(&g_ll_flag, 1, __ATOMIC_ACQUIRE)) {
+            do {
+                spu_lockline_relax();
+                if (++spins >= 2048u) { spins = 0; sched_yield(); }
+            } while (__atomic_load_n(&g_ll_flag, __ATOMIC_RELAXED));
+        }
+        return;
+    }
+#endif
     if (!pthread_mutex_trylock(&g_lockline)) return;
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
     for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
@@ -114,7 +139,13 @@ void spu_lockline_lock(void)
     }
     if (pthread_mutex_lock(&g_lockline)) abort();
 }
-void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
+void spu_lockline_unlock(void)
+{
+#if defined(LBP_PS5)
+    if (s_ll_spin > 0) { __atomic_store_n(&g_ll_flag, 0, __ATOMIC_RELEASE); return; }
+#endif
+    if (pthread_mutex_unlock(&g_lockline)) abort();
+}
 #endif
 
 /* ===========================================================================
