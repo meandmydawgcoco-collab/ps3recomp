@@ -25,7 +25,9 @@ typedef struct {
 
 typedef struct {
     volatile int vsync;             /* 1; 0: pictures are shown at once (Vulkan) */
-    volatile int stretch;           /* 0: the picture keeps its shape */
+    volatile int stretch;           /* 0: fit 16:9, 1: expand horizontal view for ultrawide */
+    volatile int motion_enabled;    /* pass through DualSense motion sensors when the title asks */
+    volatile int motion_sensitivity;/* percent, 100 is the DualSense sensor scale */
     volatile int rumble_percent;    /* 100 */
     volatile int volume_percent;    /* 100 */
     volatile int render_percent;    /* how large the title is drawn, in its own size; 0: 100 (Vulkan) */

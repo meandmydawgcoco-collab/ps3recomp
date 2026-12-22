@@ -1,5 +1,11 @@
 # ps3recomp
 
+> [!WARNING]
+> **NEVER run random, untrusted PowerShell scripts from strangers.** Not from issues, comments, Discord or videos.
+> A command like `iex (irm ...)` downloads and runs a program from someone else's site, and can take over your PC.
+> This project never asks you to paste one: the only PowerShell it uses is in its own files and releases.
+> If a comment tells you to run one, don't, and report it.
+
 ### *Because the Cell processor deserves a second life*
 
 > Static recompilation runtime libraries for PlayStation 3 titles.

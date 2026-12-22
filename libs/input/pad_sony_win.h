@@ -46,6 +46,12 @@ typedef struct {
     volatile LONG  seen;              /* a report came */
     CRITICAL_SECTION lock;
     XINPUT_STATE   state;
+    short          motion[6];          /* DualSense gyro xyz, then accelerometer xyz */
+    int            motion_seen;
+    int            motion_report_logged;
+    ULONGLONG      motion_diag_at;
+    short          motion_zero[3];
+    int            motion_calibrated;
 } sony_pad;
 
 static sony_pad s_sony[SONY_MAX];
@@ -113,6 +119,46 @@ static int sony_parse(const unsigned char* r, size_t n, int dualsense, XINPUT_ST
     return 1;
 }
 
+/* DualSense report sensor fields (little endian), following Sony's common USB/BT report layout. */
+static int sony_parse_motion(const unsigned char* r, size_t n, short out[6])
+{
+    size_t off;
+    if (r[0] == 0x01 && n >= 64) off = 16;       /* USB report ID + common report */
+    else if (r[0] == 0x31 && n >= 30) off = 17;  /* Bluetooth ID and sequence, then the same common report */
+    else return 0;
+    for (int i = 0; i < 6; i++) {
+        const unsigned p = (unsigned)off + (unsigned)i * 2;
+        out[i] = (short)((unsigned)r[p] | ((unsigned)r[p + 1] << 8));
+    }
+    return 1;
+}
+
+typedef BOOLEAN (WINAPI *sony_hid_get_feature_fn)(HANDLE, PVOID, ULONG);
+
+static int sony_path_is_bluetooth(const wchar_t* path)
+{
+    wchar_t lower[512];
+    size_t i = 0;
+    for (; path[i] && i + 1 < sizeof lower / sizeof lower[0]; i++) lower[i] = (wchar_t)towlower(path[i]);
+    lower[i] = 0;
+    return wcsstr(lower, L"vid&0002054c") != NULL;
+}
+
+/* A Bluetooth DualSense starts with short reports that omit its IMU. Reading
+ * feature report 0x05 switches it to full report 0x31, which carries gyro/accel. */
+static int sony_enable_full_report(HANDLE h)
+{
+    static HMODULE hid;
+    static sony_hid_get_feature_fn get_feature;
+    if (!hid) {
+        hid = LoadLibraryExW(L"hid.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (hid) get_feature = (sony_hid_get_feature_fn)(void (*)(void))GetProcAddress(hid, "HidD_GetFeature");
+    }
+    if (!get_feature) return 0;
+    unsigned char feature[41] = { 0x05 };
+    return get_feature(h, feature, sizeof feature) != FALSE;
+}
+
 /* the vendor and product out of a HID device path: "...vid_054c&pid_09cc..." (USB) or
  * "..._vid&0002054c_pid&09cc..." (Bluetooth); 0 when it isn't a Sony pad, 1 a DS4, 2 a DualSense */
 static int sony_kind(const wchar_t* path)
@@ -154,9 +200,22 @@ static DWORD WINAPI sony_reader(LPVOID arg)
         if (!ReadFile(p->h, buf, sizeof buf, &got, NULL)) break;   /* unplugged */
         XINPUT_STATE s;
         if (!sony_parse(buf, got, p->dualsense, &s)) continue;
+        short motion[6];
+        const int has_motion = p->dualsense && sony_parse_motion(buf, got, motion);
         EnterCriticalSection(&p->lock);
         s.dwPacketNumber = p->state.dwPacketNumber + 1;
         p->state = s;
+        if (has_motion) {
+            memcpy(p->motion, motion, sizeof motion); p->motion_seen = 1;
+            if (!p->motion_calibrated) {
+                for (int axis = 0; axis < 3; axis++) p->motion_zero[axis] = motion[axis + 3];
+                p->motion_calibrated = 1;
+            }
+            if (!p->motion_report_logged) {
+                printf("[cellPad] DualSense motion report active (0x%02X, %lu bytes)\n", buf[0], (unsigned long)got);
+                p->motion_report_logged = 1;
+            }
+        }
         LeaveCriticalSection(&p->lock);
         InterlockedExchange(&p->seen, 1);
     }
@@ -194,12 +253,20 @@ static void sony_open(const wchar_t* path, int kind)
         p->path[511] = 0;
         p->dualsense = kind == 2;
         memset(&p->state, 0, sizeof p->state);
+        memset(p->motion, 0, sizeof p->motion);
+        memset(p->motion_zero, 0, sizeof p->motion_zero);
+        p->motion_seen = p->motion_calibrated = p->motion_report_logged = 0;
+        p->motion_diag_at = 0;
+        if (p->dualsense && sony_path_is_bluetooth(path)) {
+            const int enabled = sony_enable_full_report(h);
+            printf("[cellPad] DualSense Bluetooth full motion report request: %s\n", enabled ? "sent" : "failed");
+        }
         LeaveCriticalSection(&p->lock);
         InterlockedExchange(&p->alive, 1);
         HANDLE t = CreateThread(NULL, 64 * 1024, sony_reader, p, 0, NULL);
         if (!t) { CloseHandle(h); p->h = INVALID_HANDLE_VALUE; InterlockedExchange(&p->alive, 0); return; }
         CloseHandle(t);
-        printf("[cellPad] %s found, read as an Xbox pad\n", kind == 2 ? "DualSense" : "DualShock 4");
+        printf("[cellPad] %s found; buttons and sticks mapped to PS3 controls\n", kind == 2 ? "DualSense" : "DualShock 4");
         return;
     }
 }
@@ -270,6 +337,24 @@ static int sony_get(int n, XINPUT_STATE* out)
         if (n-- > 0) continue;
         EnterCriticalSection(&p->lock);
         *out = p->state;
+        LeaveCriticalSection(&p->lock);
+        return 1;
+    }
+    return 0;
+}
+
+static int sony_get_motion(int n, int out[6])
+{
+    if (s_sony_on != 1) return 0;
+    for (int i = 0; i < SONY_MAX; i++) {
+        sony_pad* p = &s_sony[i];
+        if (!p->alive || !p->seen) continue;
+        EnterCriticalSection(&p->lock);
+        const int ok = p->dualsense && p->motion_seen;
+        if (!ok) { LeaveCriticalSection(&p->lock); continue; }
+        if (n-- > 0) { LeaveCriticalSection(&p->lock); continue; }
+        for (int axis = 0; axis < 3; axis++) out[axis] = p->motion[axis];
+        for (int axis = 0; axis < 3; axis++) out[axis + 3] = (int)p->motion[axis + 3] - p->motion_zero[axis];
         LeaveCriticalSection(&p->lock);
         return 1;
     }
