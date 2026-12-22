@@ -4056,7 +4056,10 @@ static u32 vk_eng_cube_units(const char* ps_hlsl)
 /* A program that reads its position on the screen gets the title's pixels:
  * the engine puts the size of one of ours in fp_alpha.w. The antialiasing
  * grid's rounding (rsx_fp_apply_wpos_grid) stays for pictures at the title's
- * own size; a larger one wants the place in between. */
+ * own size; a larger one wants the place in between. The 1/256 on top is for
+ * fetches that land on the edge of two samples, which the RSX gives to the
+ * later one: LittleBigPlanet's glass steps half a sample from the middle of
+ * one, and came out in stripes where the host rounded the other way. */
 static char* vk_eng_scaled_wpos(const char* hlsl)
 {
     static const char grid[] = "input.position.xy = floor(input.position.xy / float2(";
@@ -4069,10 +4072,13 @@ static char* vk_eng_scaled_wpos(const char* hlsl)
     if (at) {
         unsigned sx = 1, sy = 1;
         const char* end = strchr(at, '\n');
+        /* one that leaves samples out steps from sample to sample at any size */
+        const int by_sample = strstr(hlsl, "uint2 _s = uint2(input.position.xy") != NULL;
         if (!end || sscanf(at + sizeof grid - 1, "%u, %u", &sx, &sy) != 2) { free(out); return NULL; }
         const int k = sprintf(out + (at - hlsl),
-            "input.position.xy = fp_alpha.w == 1.0 ? floor(input.position.xy / float2(%u, %u)) + 0.5 "
-            ": input.position.xy * fp_alpha.w / float2(%u, %u);", sx, sy, sx, sy);
+            "input.position.xy = fp_alpha.w == 1.0 ? floor(input.position.xy / float2(%u, %u)) + 0.50390625 "
+            ": %sinput.position.xy * fp_alpha.w / float2(%u, %u)%s;", sx, sy, by_sample ? "floor(" : "", sx, sy,
+            by_sample ? ") + 0.50390625" : "");
         memcpy(out, hlsl, (size_t)(at - hlsl));
         strcpy(out + (at - hlsl) + k, end);
         return out;

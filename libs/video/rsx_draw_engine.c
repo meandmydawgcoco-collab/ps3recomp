@@ -2548,6 +2548,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     rsx_dsp_get_surface(&g.rsx, &sf);
     const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
+    /* SET_ANTI_ALIASING_CONTROL: enable in bit 0, the samples a draw may write
+     * in the top half (rsx_fp_apply_sample_mask). */
+    const u32 aa_ctrl = rsx_dsp_reg(&g.rsx, 0x1D7Cu);
+    const u32 sample_mask = wpos_scaled && (aa_ctrl & 1u) ? aa_ctrl >> 16 : 0xFFFFu;
 
     /* Identity: the vertex program's own bytes, the fragment program's
      * STRUCTURE (its inline constants are hoisted into the buffered block, so
@@ -2580,6 +2584,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
+        if (sample_mask != 0xFFFFu) key = eng_fnv1a(&sample_mask, sizeof sample_mask, key);
     }
     if (point_key) key = eng_fnv1a(&point_key, sizeof point_key, key);
     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
@@ -2627,6 +2632,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
         if (fi > 0 && wpos_scaled &&
             rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
+            fi = -1;
+        if (fi > 0 && rsx_fp_apply_sample_mask(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0],
+                                               wpos_grid[1], sample_mask) < 0)
             fi = -1;
         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
                                                 (const u32 (*)[3])unnorm_dim, cube_mask,

@@ -102,6 +102,14 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
  * point is not found, the grid is already applied, or the buffer is short. */
 int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
 
+/* The sample coverage mask (SET_ANTI_ALIASING_CONTROL's top half) on the same
+ * kind of surface: four bits, one a sample, for each pixel of a 2x2 block. The
+ * program drops the samples the mask leaves out, before anything else it does.
+ * Call after rsx_fp_apply_wpos_grid; needs a buffered program, whose fp_alpha.w
+ * is the size of a host pixel in samples (0 counts as 1). Returns 1 when
+ * patched, 0 when the mask covers every sample, or -1 without mutation. */
+int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask);
+
 /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a
  * half float and X32/W32Z32Y32X32 use a 32-bit float. */
