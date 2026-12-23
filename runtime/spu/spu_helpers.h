@@ -1163,28 +1163,35 @@ SPU__X8_INLINE __m128 spu__rz_ld(u128 a) { return _mm_castsi128_ps(spu__x8_ld(a)
 SPU__X8_INLINE __m128i spu__rz_ok(__m128 s) {
     return _mm_castps_si128(_mm_cmplt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), s), _mm_set1_ps(0x1.fffffep127f)));
 }
+/* The common question, any lane not ok, with one constant: adding 0x00800001 to the bits carries into the sign
+ * exactly when the magnitude is FLT_MAX or more. */
+SPU__X8_INLINE int spu__rz_allok(__m128 s) {
+    const __m128i i = _mm_castps_si128(s);
+    const __m128 t = _mm_castsi128_ps(_mm_xor_si128(_mm_add_epi32(i, _mm_set1_epi32(0x00800001)), i));
+    return _mm_testz_ps(t, t);
+}
 SPU__X8_INLINE u128 spu__rz_st(__m128 s) {
-    return spu__x8_st(_mm_castps_si128(_mm_and_ps(s, _mm_cmpneq_ps(s, _mm_setzero_ps()))));
+    return spu__x8_st(_mm_castps_si128(_mm_add_ps(s, _mm_setzero_ps())));   /* rounding toward zero, -0 + +0 = +0 */
 }
 SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) {
     __m128 x = spu__rz_ld(a); SPU__RZ_OPAQUE(x);
-    const __m128 s = _mm_add_ps(x, spu__rz_ld(b)); const __m128i ok = spu__rz_ok(s);
-    return __builtin_expect(spu__x8_all4(ok), 1) ? spu__rz_st(s) : spu__x8_fa_fix(spu__rz_st(s), ok, a, b, 0);
+    const __m128 s = _mm_add_ps(x, spu__rz_ld(b));
+    return __builtin_expect(spu__rz_allok(s), 1) ? spu__rz_st(s) : spu__x8_fa_fix(spu__rz_st(s), spu__rz_ok(s), a, b, 0);
 }
 SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) {
     __m128 x = spu__rz_ld(a); SPU__RZ_OPAQUE(x);
-    const __m128 s = _mm_sub_ps(x, spu__rz_ld(b)); const __m128i ok = spu__rz_ok(s);
-    return __builtin_expect(spu__x8_all4(ok), 1) ? spu__rz_st(s) : spu__x8_fa_fix(spu__rz_st(s), ok, a, b, 0x80000000u);
+    const __m128 s = _mm_sub_ps(x, spu__rz_ld(b));
+    return __builtin_expect(spu__rz_allok(s), 1) ? spu__rz_st(s) : spu__x8_fa_fix(spu__rz_st(s), spu__rz_ok(s), a, b, 0x80000000u);
 }
 SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     __m128 x = spu__rz_ld(a); SPU__RZ_OPAQUE(x);
-    const __m128 s = _mm_mul_ps(x, spu__rz_ld(b)); const __m128i ok = spu__rz_ok(s);
-    return __builtin_expect(spu__x8_all4(ok), 1) ? spu__rz_st(s) : spu__x8_fm_fix(spu__rz_st(s), ok, a, b);
+    const __m128 s = _mm_mul_ps(x, spu__rz_ld(b));
+    return __builtin_expect(spu__rz_allok(s), 1) ? spu__rz_st(s) : spu__x8_fm_fix(spu__rz_st(s), spu__rz_ok(s), a, b);
 }
 #define SPU__RZ_FMA(name, op, np, nc) SPU__X8_INLINE u128 name(u128 a, u128 b, u128 c) { \
     __m128 x = spu__rz_ld(a); SPU__RZ_OPAQUE(x); \
-    const __m128 s = op(x, spu__rz_ld(b), spu__rz_ld(c)); const __m128i ok = spu__rz_ok(s); \
-    return __builtin_expect(spu__x8_all4(ok), 1) ? spu__rz_st(s) : spu__x8_fma_fix(spu__rz_st(s), ok, a, b, c, np, nc); }
+    const __m128 s = op(x, spu__rz_ld(b), spu__rz_ld(c));  \
+    return __builtin_expect(spu__rz_allok(s), 1) ? spu__rz_st(s) : spu__x8_fma_fix(spu__rz_st(s), spu__rz_ok(s), a, b, c, np, nc); }
 SPU__RZ_FMA(spu_fma,  _mm_fmadd_ps,  0, 0)              /* a*b + c */
 SPU__RZ_FMA(spu_fms,  _mm_fmsub_ps,  0, 0x80000000u)    /* a*b - c */
 SPU__RZ_FMA(spu_fnms, _mm_fnmadd_ps, 0x80000000u, 0)    /* c - a*b */
