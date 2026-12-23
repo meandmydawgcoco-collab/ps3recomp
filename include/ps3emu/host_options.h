@@ -2,6 +2,7 @@
  * starts out as it is without a menu. Defined in libs/input/cellPad.c. */
 #ifndef PS3EMU_HOST_OPTIONS_H
 #define PS3EMU_HOST_OPTIONS_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -42,9 +43,16 @@ typedef struct {
     volatile uint8_t pad_lx, pad_ly, pad_rx, pad_ry;
     /* nonzero: a file the title opens is treated as missing */
     int  (*file_hidden)(const char* host_path);
+    /* may write another file's path over the one a title is about to read */
+    void (*file_instead)(char* host_path, size_t cap);
+    /* n bytes from pos of a file opened through sys_fs, on their way to the title */
+    void (*file_read)(const char* host_path, uint64_t pos, void* bytes, size_t n);
 } ps3_host_options;
 
 extern ps3_host_options g_ps3_host_options;
+
+/* The language the title is told, a CELL_SYSUTIL_LANG number (cellSysutil.c, PS3_LANG). */
+int ps3_system_language(void);
 
 #ifdef _WIN32
 /* The Vulkan window (HWND) or NULL, whether it is full screen, and a request

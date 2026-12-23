@@ -22,6 +22,7 @@
 #include "ps3emu/error_codes.h"
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "ps3emu/fs_write_check.h"
+#include "ps3emu/host_options.h"
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include <stdint.h>
 #include <stdio.h>
@@ -322,6 +323,8 @@ static void cellFsOpen(ppu_context* ctx)
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    if (g_ps3_host_options.file_instead && (flags & 0x3) != CELL_FS_O_WRONLY && !(flags & CELL_FS_O_CREAT))
+        g_ps3_host_options.file_instead(hpath, sizeof hpath);
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
      * file and that is opened in its place. */
