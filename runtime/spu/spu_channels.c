@@ -1976,6 +1976,19 @@ static int s_ovl_src_count = 0;
  * s_ovl_src_count. A reader that acquired that count cannot miss the flag.
  * This lets EA-only registries reject unrelated GETs of every size. */
 static atomic_int s_ovl_has_sig;
+/* Which first words the signatures have, a bit each by hash, set before the entry is published. Nearly every
+ * large GET is data: one look here instead of comparing it with every module (1.5% of a job-heavy frame). */
+static uint64_t s_ovl_sig_words[64];
+static inline uint32_t spu_ovl_sig_bit(const uint8_t* p)
+{
+    uint32_t w; memcpy(&w, p, 4);
+    return (w * 0x9E3779B1u) >> 20;
+}
+static inline int spu_ovl_sig_maybe(const uint8_t* p)
+{
+    const uint32_t b = spu_ovl_sig_bit(p);
+    return (int)((__atomic_load_n(&s_ovl_sig_words[b >> 6], __ATOMIC_ACQUIRE) >> (b & 63u)) & 1u);
+}
 
 /* Every MFC GET is checked against the registered sources, and a job that
  * streams its data in small pieces issues thousands of GETs a frame against
@@ -2216,6 +2229,7 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
+        __atomic_fetch_or(&s_ovl_sig_words[spu_ovl_sig_bit(sig) >> 6], 1ull << (spu_ovl_sig_bit(sig) & 63u), __ATOMIC_RELEASE);
         atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
@@ -2298,7 +2312,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
      * Acquire count before the signature flag: if this snapshot contains a
      * signature, its earlier flag publication is visible. A racing future
      * signature can only force an unnecessary scan of the older snapshot. */
-    if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
+    if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire) || !spu_ovl_sig_maybe(ls)) &&
         !spu_ovl_ea_known(ea)) return;
     for (int i = 0; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
