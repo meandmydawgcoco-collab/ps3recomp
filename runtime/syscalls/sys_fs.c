@@ -616,6 +616,8 @@ int64_t sys_fs_read(ppu_context* ctx)
     vm_note_write(buf_addr, (size_t)size);   /* kernel write into guest memory (#727) */
     size_t nread = fread(buf, 1, (size_t)size, fp);
     vm_note_write_check(nread < (size_t)size && ferror(fp) && errno == EFAULT, "sys_fs read");
+    if (g_ps3_host_options.file_read && nread && f && f->active && pos_before >= 0)
+        g_ps3_host_options.file_read(f->path, (uint64_t)pos_before, buf, nread);
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
      *

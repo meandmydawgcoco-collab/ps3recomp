@@ -420,6 +420,8 @@ static s32 sysutil_language(void)
     return lang;
 }
 
+int ps3_system_language(void) { return (int)sysutil_language(); }
+
 s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
 {
     if (!value_ea)
