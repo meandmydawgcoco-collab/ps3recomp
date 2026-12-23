@@ -58,6 +58,8 @@ int main(void) {
     const u128 z = spu_zero();
     for (long n = 0; n < 2000000; n++) {
         const u128 a = rv(), b = rv(), c = rv();
+        T2(spu_shlqbi); T2(spu_rotqbi); T2(spu_rotqmbi);
+        { const int imm = (int)(rnd() & 127) - 64; TI(spu_shlqbii); TI(spu_rotqbii); TI(spu_rotqmbii); }
         const int imm = (int)(rnd() % 3 == 0 ? (int32_t)rword() : (int32_t)(rnd() % 256) - 128);
         T2(spu_a); T2(spu_sf); T2(spu_and); T2(spu_or); T2(spu_xor);
         T2(spu_ceq); T2(spu_cgt); T2(spu_clgt); T3(spu_selb);

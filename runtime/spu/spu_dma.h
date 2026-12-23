@@ -19,6 +19,7 @@
 #include "../../include/ps3emu/log_first.h"
 #include "../../include/ps3emu/ps3_trace.h"   /* PS3RECOMP_TRACE: tag-status waits */
 #include "spu_coherency.h"
+#include "spu_coh_bitmap.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -231,9 +232,63 @@ static inline void spu_dma_copy(void* dst, const void* src, uint32_t size)
     memcpy(dst, src, size);
 }
 
+#if defined(LBP_PS5)
+/* The PS5's short way through mfc_do_transfer: a plain, well-formed GET or PUT between local store and
+ * committed main memory that no diagnostic asks about. It does what the full path does to such a transfer
+ * and nothing else; everything out of the ordinary (reserved lines, peer local stores, storage controls,
+ * any diagnostic variable set) returns 0 and takes the full path. SPU_DMA_FAST=0 turns it off. */
+__attribute__((noinline, cold, unused)) static int mfc_fast_option(void)
+{
+    static const char* const diag[] = {
+        "PS3RECOMP_SPU_PUT_WATCH", "SPU_DMA_WATCH", "SPU_DMA_RANGE", "SPU_DMA_LAX", "SPU_DMACHK", "SPU_GETHIST",
+        "SPU_PUTHIST", "SPU_MFC_TRACE", "SPU_STACKEA_WATCH", "SPU_DMATRACE_ALL", "SPU_DUMP_GET", "SPU_DSP_IMAGE_EA",
+        "LBP_SKIP_NULL_DMA", "SPU_OVL_DIAG", "SPU_SMC_WATCH", "SPU_LS_WATCH", "SPU_LOCKGUARD", "SPU_POISON_DMA_WATCH",
+        "SPU_DUMP_OVL" };
+    const char* e = getenv("SPU_DMA_FAST");
+    if (e && e[0] == '0') return 0;
+    for (unsigned i = 0; i < sizeof diag / sizeof diag[0]; i++) if (getenv(diag[i])) return 0;
+    return 1;
+}
+static inline __attribute__((always_inline)) int mfc_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t ea64,
+                                                                   uint32_t size, uint32_t cmd)
+{
+    static int s_on = -1;
+    if (__builtin_expect(s_on <= 0, 0)) { if (s_on < 0) s_on = mfc_fast_option(); if (!s_on) return 0; }
+    const uint32_t ea = (uint32_t)ea64, op = cmd & 0xFFFCu;
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    lsa &= SPU_LS_MASK;
+    if ((op != 0x40u && op != 0x20u) || size - 1u >= 0x4000u || (size >= 16u && (size & 15u)) || ((lsa ^ ea) & 15u) ||
+        (ea64 >> 32) || ea < 0x10000u || ea >= SPU_THREAD_EA_BASE || lsa + size > SPU_LS_SIZE || !vm_base ||
+        spu->image_id == 22) return 0;
+    const uint32_t end = ea + size - 1u;
+    if (!((g_vm_page_bitmap[ea >> 19] >> ((ea >> 16) & 7u)) & 1u) || !((g_vm_page_bitmap[end >> 19] >> ((end >> 16) & 7u)) & 1u))
+        return 0;
+    if (op == 0x40u) {
+        extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+        spu_dma_copy(&spu->ls[lsa], vm_base + ea, size);
+        spu_overlay_note_get(spu, ea, &spu->ls[lsa], size);
+        return 1;
+    }
+    if (ea < 0x40005000u && ea + size > 0x40003000u) return 0;   /* the full path reports these */
+    const uint32_t a0 = ea & ~127u, a1 = end & ~127u;
+    for (uint32_t a = a0; a <= a1; a += 128u) if (spu_coh_line_reserved(a)) return 0;
+    spu_dma_copy(vm_base + ea, &spu->ls[lsa], size);
+    for (uint32_t a = a0; a <= a1; a += 128u)
+        if (__builtin_expect(spu_coh_line_reserved(a), 0)) {   /* reserved during the copy: as the full path */
+            spu_lockline_lock(); spu_coh_notify_write_except(a, spu); spu_lockline_unlock();
+        }
+    { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size); if (g_spu_put_hook) g_spu_put_hook(ea, size); }
+    { extern void spu_ppu_wait_poke(uint32_t ea, uint32_t size); spu_ppu_wait_poke(ea, size); }
+    return 1;
+}
+#endif
+
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+#if defined(LBP_PS5)
+    if (__builtin_expect(mfc_transfer_fast(spu, lsa, ea, size, cmd), 1)) return 0;
+#endif
     { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
       if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
                         s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
@@ -899,7 +954,22 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
+#if defined(LBP_PS5)
+    /* The console's MFC fetches a list's elements side by side. One after another, each GET waits for memory
+     * alone, so ask for the start of the coming elements' data early (a prefetch of a bad address does nothing).
+     * SPU_DMA_AHEAD=<n>: how many elements ahead, 0 = off. */
+    static int s_ahead = -1;
+    if (s_ahead < 0) { const char* e = getenv("SPU_DMA_AHEAD"); s_ahead = e ? atoi(e) : 4; }
+    const uint32_t ahead = mfc_is_get(base_cmd) && s_ahead > 0 ? (uint32_t)s_ahead : 0u;
+#endif
     for (uint32_t i = 0; i < num_left; i++) {
+#if defined(LBP_PS5)
+        for (uint32_t k = i ? i + ahead : 1u; ahead && k <= i + ahead && k < num_left; k++) {
+            const uint32_t pe = (elem_lsa + k * 8) & SPU_LS_MASK;
+            const uint32_t ps = spu_ls_read32(spu, pe) & 0x7FFFu, pa = spu_ls_read32(spu, pe + 4);
+            for (uint32_t o = 0; o < ps && o < 256u; o += 64u) __builtin_prefetch(vm_base + pa + o);
+        }
+#endif
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);

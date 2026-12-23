@@ -372,6 +372,141 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
         uint32_t v = (!(x <= y) ? 0x80000000u : 0) | (!(x >= -y) ? 0x40000000u : 0);
         inb &= v == 0; vmx_sw(r, i, v); } VMX_OUT; return (uint32_t)(inb << 1); }
 
+/* ======================================================================
+ * whole-register forms of the ops the lifter used to write out in place
+ * ==================================================================== */
+#if defined(__AVX2__) && defined(__FMA__) && !defined(PPU_VMX_SCALAR)
+#include <immintrin.h>
+#define VMX_X86 1
+#define VMXS static inline __attribute__((always_inline, unused))
+#define VMXS_LD(p)   _mm_loadu_si128((const __m128i*)(p))
+#define VMXS_ST(p,v) _mm_storeu_si128((__m128i*)(p), (v))
+VMXS void vmx_vperm(void* d, const void* a, const void* b, const void* c) {
+    const __m128i s = VMXS_LD(c), n = _mm_and_si128(s, _mm_set1_epi8(15));
+    VMXS_ST(d, _mm_blendv_epi8(_mm_shuffle_epi8(VMXS_LD(a), n), _mm_shuffle_epi8(VMXS_LD(b), n), _mm_slli_epi16(s, 3))); }
+VMXS __m128i vmxs_iota(uint32_t n) { return _mm_add_epi8(_mm_set1_epi8((char)n), _mm_setr_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)); }
+VMXS void vmx_lvsl(void* d, uint32_t sh) { VMXS_ST(d, vmxs_iota(sh & 15u)); }
+/* m = the aligned quadword holding ea: bytes from ea to its end, zeros after */
+VMXS void vmx_lvlx(void* d, const void* m, uint32_t sh) {
+    VMXS_ST(d, _mm_shuffle_epi8(VMXS_LD(m), _mm_adds_epu8(vmxs_iota(sh & 15u), _mm_set1_epi8(0x70)))); }
+#define vmx_vsldoi(d, a, b, n) VMXS_ST(d, _mm_alignr_epi8(VMXS_LD(b), VMXS_LD(a), (n)))
+#define vmx_vspltw(d, b, n)    VMXS_ST(d, _mm_shuffle_epi32(VMXS_LD(b), (n) * 0x55))
+VMXS void vmx_vspltisw(void* d, int v) { VMXS_ST(d, _mm_shuffle_epi8(_mm_set1_epi32(v), _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12))); }
+VMXS void vmx_vxor(void* d, const void* a, const void* b)  { VMXS_ST(d, _mm_xor_si128(VMXS_LD(a), VMXS_LD(b))); }
+VMXS void vmx_vand(void* d, const void* a, const void* b)  { VMXS_ST(d, _mm_and_si128(VMXS_LD(a), VMXS_LD(b))); }
+VMXS void vmx_vor(void* d, const void* a, const void* b)   { VMXS_ST(d, _mm_or_si128(VMXS_LD(a), VMXS_LD(b))); }
+VMXS void vmx_vandc(void* d, const void* a, const void* b) { VMXS_ST(d, _mm_andnot_si128(VMXS_LD(b), VMXS_LD(a))); }
+VMXS void vmx_vnor(void* d, const void* a, const void* b)  { VMXS_ST(d, _mm_xor_si128(_mm_or_si128(VMXS_LD(a), VMXS_LD(b)), _mm_set1_epi32(-1))); }
+VMXS void vmx_vsel(void* d, const void* a, const void* b, const void* c) {
+    const __m128i m = VMXS_LD(c); VMXS_ST(d, _mm_or_si128(_mm_andnot_si128(m, VMXS_LD(a)), _mm_and_si128(m, VMXS_LD(b)))); }
+VMXS void vmx_vmrghw(void* d, const void* a, const void* b) { VMXS_ST(d, _mm_unpacklo_epi32(VMXS_LD(a), VMXS_LD(b))); }
+VMXS void vmx_vmrglw(void* d, const void* a, const void* b) { VMXS_ST(d, _mm_unpackhi_epi32(VMXS_LD(a), VMXS_LD(b))); }
+
+/* Four lanes at once, bit for bit what the scalar helpers above return
+ * (runtime/ppu/tests/test_ppu_vmx_simd.c compares them). Where a lane needs a NaN
+ * operand's payload or a saturation bit, the scalar helper does the vector. */
+VMXS __m128i vmxs_sw(__m128i x) { return _mm_shuffle_epi8(x, _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12)); }
+VMXS __m128i vmxs_nj(uint32_t vscr) { return _mm_set1_epi32((vscr & VMX_NJ) ? 0x7FFFFFFF : 0); }
+VMXS __m128i vmxs_fl(__m128i x, __m128i nj) {
+    const __m128i z = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return _mm_andnot_si128(_mm_and_si128(z, nj), x); }
+VMXS __m128 vmxs_in(const void* p, __m128i nj) { return _mm_castsi128_ps(vmxs_fl(vmxs_sw(VMXS_LD(p)), nj)); }
+VMXS void vmxs_out(void* d, __m128 r, __m128i nj) { VMXS_ST(d, vmxs_sw(vmxs_fl(_mm_castps_si128(r), nj))); }
+VMXS int vmxs_nan(__m128 r) { return __builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(r, r)), 0); }
+VMXS __m128 vmxs_fix(__m128 r) { return _mm_blendv_ps(r, _mm_castsi128_ps(_mm_set1_epi32(0x7FC00000)), _mm_cmpunord_ps(r, r)); }
+#define VMXS_SLOW2(name) __attribute__((noinline, cold, unused)) static void name##_slow(void* d, const void* a, const void* b, uint32_t vscr) { name(d, a, b, vscr); }
+VMXS_SLOW2(vmx_vaddfp) VMXS_SLOW2(vmx_vsubfp) VMXS_SLOW2(vmx_vmaxfp) VMXS_SLOW2(vmx_vminfp)
+VMXS void vmxs_vaddfp(void* d, const void* a, const void* b, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    const __m128 r = _mm_add_ps(vmxs_in(a, nj), vmxs_in(b, nj));
+    if (vmxs_nan(r)) { vmx_vaddfp_slow(d, a, b, vscr); return; } vmxs_out(d, r, nj); }
+VMXS void vmxs_vsubfp(void* d, const void* a, const void* b, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    const __m128 r = _mm_sub_ps(vmxs_in(a, nj), vmxs_in(b, nj));
+    if (vmxs_nan(r)) { vmx_vsubfp_slow(d, a, b, vscr); return; } vmxs_out(d, r, nj); }
+/* both orders: equal operands differ only as +0/-0, where max wants +0 and min -0 */
+VMXS void vmxs_vmaxfp(void* d, const void* a, const void* b, uint32_t vscr) { const __m128i no = _mm_setzero_si128();
+    const __m128 x = vmxs_in(a, no), y = vmxs_in(b, no);
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(x, y)), 0)) { vmx_vmaxfp_slow(d, a, b, vscr); return; }
+    vmxs_out(d, _mm_and_ps(_mm_max_ps(x, y), _mm_max_ps(y, x)), vmxs_nj(vscr)); }
+VMXS void vmxs_vminfp(void* d, const void* a, const void* b, uint32_t vscr) { const __m128i no = _mm_setzero_si128();
+    const __m128 x = vmxs_in(a, no), y = vmxs_in(b, no);
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(x, y)), 0)) { vmx_vminfp_slow(d, a, b, vscr); return; }
+    vmxs_out(d, _mm_or_ps(_mm_min_ps(x, y), _mm_min_ps(y, x)), vmxs_nj(vscr)); }
+VMXS void vmxs_vmaddfp(void* d, const void* a, const void* b, const void* c, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    vmxs_out(d, vmxs_fix(_mm_fmadd_ps(vmxs_in(a, nj), vmxs_in(c, nj), vmxs_in(b, nj))), nj); }
+VMXS void vmxs_vnmsubfp(void* d, const void* a, const void* b, const void* c, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    const __m128 r = _mm_fmsub_ps(vmxs_in(a, nj), vmxs_in(c, nj), vmxs_in(b, nj));
+    vmxs_out(d, vmxs_fix(_mm_xor_ps(r, _mm_set1_ps(-0.0f))), nj); }
+#define VMXS_SLOW1(name) __attribute__((noinline, cold, unused)) static void name##_slow(void* d, const void* b, uint32_t vscr) { name(d, b, vscr); }
+VMXS_SLOW1(vmx_vrefp) VMXS_SLOW1(vmx_vrsqrtefp)
+VMXS void vmxs_vrefp(void* d, const void* b, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    const __m128 r = _mm_div_ps(_mm_set1_ps(1.0f), vmxs_in(b, nj));
+    if (vmxs_nan(r)) { vmx_vrefp_slow(d, b, vscr); return; } vmxs_out(d, r, nj); }
+VMXS void vmxs_vrsqrtefp(void* d, const void* b, uint32_t vscr) { const __m128i nj = vmxs_nj(vscr);
+    const __m128 r = _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(vmxs_in(b, nj)));
+    if (vmxs_nan(r)) { vmx_vrsqrtefp_slow(d, b, vscr); return; } vmxs_out(d, r, nj); }
+VMXS void vmxs_vcfsx(void* d, const void* b, unsigned uimm) {
+    VMXS_ST(d, vmxs_sw(_mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(vmxs_sw(VMXS_LD(b))), _mm_set1_ps(vmx_pow2(-(int)(uimm & 31u))))))); }
+__attribute__((noinline, cold, unused)) static void vmx_vctsxs_slow(void* d, const void* b, unsigned uimm, uint32_t* vscr) { vmx_vctsxs(d, b, uimm, vscr); }
+VMXS void vmxs_vctsxs(void* d, const void* b, unsigned uimm, uint32_t* vscr) {
+    const __m128i r = _mm_cvttps_epi32(_mm_mul_ps(_mm_castsi128_ps(vmxs_sw(VMXS_LD(b))), _mm_set1_ps(vmx_pow2((int)(uimm & 31u)))));
+    if (__builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi32(r, _mm_set1_epi32(INT32_MIN))), 0)) { vmx_vctsxs_slow(d, b, uimm, vscr); return; }
+    VMXS_ST(d, vmxs_sw(r)); }
+VMXS uint32_t vmxs_cr(void* d, __m128i m) { VMXS_ST(d, m); const int k = _mm_movemask_ps(_mm_castsi128_ps(m)); return (uint32_t)((k == 15) << 3 | (k == 0) << 1); }
+#define VMXS_CMPF(name, op) VMXS uint32_t name(void* d, const void* a, const void* b) { \
+    return vmxs_cr(d, _mm_castps_si128(op(_mm_castsi128_ps(vmxs_sw(VMXS_LD(a))), _mm_castsi128_ps(vmxs_sw(VMXS_LD(b)))))); }
+VMXS_CMPF(vmxs_vcmpeqfp, _mm_cmpeq_ps) VMXS_CMPF(vmxs_vcmpgefp, _mm_cmpge_ps) VMXS_CMPF(vmxs_vcmpgtfp, _mm_cmpgt_ps)
+VMXS uint32_t vmxs_vcmpequw(void* d, const void* a, const void* b) { return vmxs_cr(d, _mm_cmpeq_epi32(VMXS_LD(a), VMXS_LD(b))); }
+VMXS uint32_t vmxs_vcmpgtsw(void* d, const void* a, const void* b) { return vmxs_cr(d, _mm_cmpgt_epi32(vmxs_sw(VMXS_LD(a)), vmxs_sw(VMXS_LD(b)))); }
+VMXS uint32_t vmxs_vcmpgtuw(void* d, const void* a, const void* b) { const __m128i s = _mm_set1_epi32(INT32_MIN);
+    return vmxs_cr(d, _mm_cmpgt_epi32(_mm_xor_si128(vmxs_sw(VMXS_LD(a)), s), _mm_xor_si128(vmxs_sw(VMXS_LD(b)), s))); }
+#define VMXS_I2(name, expr) VMXS void name(void* d, const void* a, const void* b) { \
+    const __m128i x = vmxs_sw(VMXS_LD(a)), y = vmxs_sw(VMXS_LD(b)); VMXS_ST(d, vmxs_sw(expr)); }
+VMXS_I2(vmx_vadduwm, _mm_add_epi32(x, y)) VMXS_I2(vmx_vsubuwm, _mm_sub_epi32(x, y))
+VMXS_I2(vmxs_vslw,  _mm_sllv_epi32(x, _mm_and_si128(y, _mm_set1_epi32(31))))
+VMXS_I2(vmxs_vsrw,  _mm_srlv_epi32(x, _mm_and_si128(y, _mm_set1_epi32(31))))
+VMXS_I2(vmxs_vsraw, _mm_srav_epi32(x, _mm_and_si128(y, _mm_set1_epi32(31))))
+#ifndef PPU_VMX_KEEP_SCALAR   /* the comparison test wants both */
+#define vmx_vaddfp vmxs_vaddfp
+#define vmx_vsubfp vmxs_vsubfp
+#define vmx_vmaxfp vmxs_vmaxfp
+#define vmx_vminfp vmxs_vminfp
+#define vmx_vmaddfp vmxs_vmaddfp
+#define vmx_vnmsubfp vmxs_vnmsubfp
+#define vmx_vrefp vmxs_vrefp
+#define vmx_vrsqrtefp vmxs_vrsqrtefp
+#define vmx_vcfsx vmxs_vcfsx
+#define vmx_vctsxs vmxs_vctsxs
+#define vmx_vcmpeqfp vmxs_vcmpeqfp
+#define vmx_vcmpgefp vmxs_vcmpgefp
+#define vmx_vcmpgtfp vmxs_vcmpgtfp
+#define vmx_vcmpequw vmxs_vcmpequw
+#define vmx_vcmpgtsw vmxs_vcmpgtsw
+#define vmx_vcmpgtuw vmxs_vcmpgtuw
+#define vmx_vslw vmxs_vslw
+#define vmx_vsrw vmxs_vsrw
+#define vmx_vsraw vmxs_vsraw
+#endif
+#else
+VMX_INL void vmx_vperm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+    for (int i = 0; i < 16; i++) { const uint8_t s = c[i] & 0x1F; r[i] = s < 16 ? a[s] : b[s - 16]; } VMX_OUT; }
+VMX_INL void vmx_lvsl(VMX_D, uint32_t sh) { uint8_t r[16]; for (int i = 0; i < 16; i++) r[i] = (uint8_t)((sh & 15u) + i); VMX_OUT; }
+VMX_INL void vmx_lvlx(VMX_D, const void* m_, uint32_t sh) { const uint8_t* m = (const uint8_t*)m_; uint8_t r[16]; sh &= 15u;
+    for (uint32_t i = 0; i < 16; i++) r[i] = sh + i < 16 ? m[sh + i] : 0; VMX_OUT; }
+VMX_INL void vmx_vsldoi(VMX_D, VMX_A, VMX_B, int n) { uint8_t t[32]; memcpy(t, a_, 16); memcpy(t + 16, b_, 16); memcpy(d_, t + n, 16); }
+VMX_INL void vmx_vspltw(VMX_D, VMX_B, int n) { uint32_t v, r[4]; memcpy(&v, (const uint8_t*)b_ + 4 * n, 4); r[0] = r[1] = r[2] = r[3] = v; VMX_OUT; }
+VMX_INL void vmx_vspltisw(VMX_D, int v) { uint8_t r[16]; for (int i = 0; i < 4; i++) vmx_sw(r, i, (uint32_t)v); VMX_OUT; }
+#define VMX_LOG(name, expr) VMX_INL void name(VMX_D, VMX_A, VMX_B) { uint64_t a[2], b[2], r[2]; memcpy(a, a_, 16); memcpy(b, b_, 16); \
+    for (int i = 0; i < 2; i++) r[i] = expr; VMX_OUT; }
+VMX_LOG(vmx_vxor, a[i] ^ b[i]) VMX_LOG(vmx_vand, a[i] & b[i]) VMX_LOG(vmx_vor, a[i] | b[i])
+VMX_LOG(vmx_vandc, a[i] & ~b[i]) VMX_LOG(vmx_vnor, ~(a[i] | b[i]))
+VMX_INL void vmx_vsel(VMX_D, VMX_A, VMX_B, VMX_C) { uint64_t a[2], b[2], c[2], r[2]; memcpy(a, a_, 16); memcpy(b, b_, 16); memcpy(c, c_, 16);
+    for (int i = 0; i < 2; i++) r[i] = (a[i] & ~c[i]) | (b[i] & c[i]); VMX_OUT; }
+VMX_INL void vmx_vmrghw(VMX_D, VMX_A, VMX_B) { uint32_t a[4], b[4], r[4]; memcpy(a, a_, 16); memcpy(b, b_, 16); r[0] = a[0]; r[1] = b[0]; r[2] = a[1]; r[3] = b[1]; VMX_OUT; }
+VMX_INL void vmx_vmrglw(VMX_D, VMX_A, VMX_B) { uint32_t a[4], b[4], r[4]; memcpy(a, a_, 16); memcpy(b, b_, 16); r[0] = a[2]; r[1] = b[2]; r[2] = a[3]; r[3] = b[3]; VMX_OUT; }
+VMX_BIN(vmx_vadduwm, 4, vmx_w, vmx_sw, (uint32_t)(x + y))
+VMX_BIN(vmx_vsubuwm, 4, vmx_w, vmx_sw, (uint32_t)(x - y))
+#endif
+
 #ifdef __cplusplus
 }
 #endif
