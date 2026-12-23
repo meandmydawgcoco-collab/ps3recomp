@@ -500,13 +500,37 @@ static u16 pad_sensor_clamp(int value)
     return (u16)value;
 }
 
-static u16 pad_sensor_smooth(u16 current, int target, int center)
+/* What a SIXAXIS would report for a DualSense's motion: m is gyro x, y, z, then
+ * accelerometer x, y, z less its reading at rest. 113 counts are one g around
+ * 512, Y rests at 399 (one g down), and every axis runs against the DualSense's.
+ * G is how fast the pad turns about its upright axis (the DualSense's gyro y,
+ * 16.4 counts per degree a second), 123 counts for 90 degrees a second. */
+static void pad_sensor_targets(const int m[6], int percent, float out[4])
 {
-    if (target >= center - 4 && target <= center + 4) target = center;
-    const int delta = target - (int)current;
-    if (delta > 1) return pad_sensor_clamp((int)current + (delta + 2) / 4);
-    if (delta < -1) return pad_sensor_clamp((int)current - (-delta + 2) / 4);
-    return current;
+    const float k = (float)percent / 100.0f;
+    out[0] = 512.0f - k * (float)m[3] * 113.0f / 8192.0f;
+    out[1] = 399.0f - k * (float)m[4] * 113.0f / 8192.0f;
+    out[2] = 512.0f - k * (float)m[5] * 113.0f / 8192.0f;
+    out[3] = 512.0f - k * (float)m[1] / 16.4f * 123.0f / 90.0f;
+}
+
+/* Goes most of the way to where the pad is in a twentieth of a second, which
+ * takes the shake of a held pad out without lagging behind it, however often
+ * the title polls. */
+#define PAD_SENSOR_SMOOTH_MS 25.0f
+static struct { float v[4]; unsigned long long at; int live; } s_pad_sensor[PAD_MAX_HOST_PORTS];
+
+static void pad_sensor_step(int slot, const float target[4], unsigned long long now)
+{
+    if (!s_pad_sensor[slot].live) {
+        memcpy(s_pad_sensor[slot].v, target, sizeof s_pad_sensor[slot].v);
+        s_pad_sensor[slot].live = 1;
+    } else {
+        const float dt = (float)(now - s_pad_sensor[slot].at);
+        const float a = 1.0f - expf(-dt / PAD_SENSOR_SMOOTH_MS);
+        for (int k = 0; k < 4; k++) s_pad_sensor[slot].v[k] += a * (target[k] - s_pad_sensor[slot].v[k]);
+    }
+    s_pad_sensor[slot].at = now;
 }
 
 static void pad_poll_xinput(void)
@@ -542,24 +566,21 @@ static void pad_poll_xinput(void)
         s_host_state[i].sensor_x = 512; s_host_state[i].sensor_y = 399;
         s_host_state[i].sensor_z = 512; s_host_state[i].sensor_g = 512;
         s_host_state[i].sensor_valid = 1;
-        if (g_ps3_host_options.motion_enabled) {
+        {
             int m[6];
             /* Steam Input or another XInput wrapper can occupy the pad slot while
              * the same DualSense still supplies motion through its native HID path. */
             const int motion_index = sony_for_slot >= 0 ? sony_for_slot : 0;
-            if (sony_get_motion(motion_index, m)) {
-                const int scale = g_ps3_host_options.motion_sensitivity;
-                /* DualSense accelerometer scale is 8192 counts per g. Sixaxis
-                 * data uses 113 counts per g around 512, with its resting Y at 399. */
-                const int denom = 8192 * 100;
-                const int target_x = 512 + (m[3] * 113 * scale) / denom;
-                const int target_y = 399 - (m[4] * 113 * scale) / denom;
-                const int target_z = 512 + (m[5] * 113 * scale) / denom;
-                const int target_g = 512 + (m[2] * scale) / 64;
-                s_host_state[i].sensor_x = pad_sensor_smooth(s_host_state[i].sensor_x, target_x, 512);
-                s_host_state[i].sensor_y = pad_sensor_smooth(s_host_state[i].sensor_y, target_y, 399);
-                s_host_state[i].sensor_z = pad_sensor_smooth(s_host_state[i].sensor_z, target_z, 512);
-                s_host_state[i].sensor_g = pad_sensor_smooth(s_host_state[i].sensor_g, target_g, 512);
+            if (g_ps3_host_options.motion_enabled && sony_get_motion(motion_index, m)) {
+                float target[4];
+                pad_sensor_targets(m, g_ps3_host_options.motion_sensitivity, target);
+                pad_sensor_step(i, target, now);
+                s_host_state[i].sensor_x = pad_sensor_clamp((int)(s_pad_sensor[i].v[0] + 0.5f));
+                s_host_state[i].sensor_y = pad_sensor_clamp((int)(s_pad_sensor[i].v[1] + 0.5f));
+                s_host_state[i].sensor_z = pad_sensor_clamp((int)(s_pad_sensor[i].v[2] + 0.5f));
+                s_host_state[i].sensor_g = pad_sensor_clamp((int)(s_pad_sensor[i].v[3] + 0.5f));
+            } else {
+                s_pad_sensor[i].live = 0;
             }
         }
         XINPUT_GAMEPAD* gp = &state.Gamepad;

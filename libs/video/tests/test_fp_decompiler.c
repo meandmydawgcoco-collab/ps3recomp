@@ -550,6 +550,19 @@ int main(void)
         check("wpos_grid_inv_w_kept", hlsl, "_rsx_inv_w(input.position)");
         check_true("wpos_grid_once", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 1) == -1);
 
+        /* The sample mask goes ahead of the grid's rounding, which it must not see. */
+        memcpy(before, hlsl, sizeof hlsl);
+        check_true("sample_mask_full_noop",
+                   rsx_fp_apply_sample_mask(hlsl, sizeof hlsl, 2, 1, 0xFFFF) == 0 &&
+                   rsx_fp_apply_sample_mask(hlsl, sizeof hlsl, 2, 1, 0x3333) == 0 &&
+                   !strcmp(before, hlsl));
+        check_true("sample_mask_short_buffer",
+                   rsx_fp_apply_sample_mask(hlsl, (u32)strlen(hlsl) + 8, 2, 1, 0x5555) == -1 &&
+                   !strcmp(before, hlsl));
+        check_true("sample_mask_2x1", rsx_fp_apply_sample_mask(hlsl, sizeof hlsl, 2, 1, 0x5555) == 1);
+        check("sample_mask_bits", hlsl, "|| ((21845u >> ");
+        check_true("sample_mask_first", strstr(hlsl, "discard; }") < strstr(hlsl, "floor(input.position.xy"));
+
         /* Two colour exports: the PSOutput entry point. */
         put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | OUTREG(2) | INSRC(0) | END); /* MOV r2, WPOS */
         put_word(prog + 28, 0);

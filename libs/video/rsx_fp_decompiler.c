@@ -1912,6 +1912,39 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy)
     return 1;
 }
 
+/* A mask that covers one of two samples is how a title draws glass that reads
+ * the target it draws into: LittleBigPlanet's Pod windows cover sample 0 and
+ * fetch sample 1, where the scene behind them stays. Written to both, the
+ * glass hid the scene from itself. A target held at less than its samples has
+ * no room for the pattern, so such a draw is left out there. */
+int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask)
+{
+    static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n",
+                                           "main(PSInput input) {\n" };
+    if (!hlsl || !capacity || !sx || !sy || sx > 2 || sy > 2) return -1;
+    const u32 used = (1u << (sx * sy)) - 1u, all = used * 0x1111u;
+    if ((mask & all) == all) return 0;
+    size_t len = 0;
+    while (len < capacity && hlsl[len]) ++len;
+    if (len == capacity || !strstr(hlsl, "float4 fp_alpha;")) return -1;
+    char* body = NULL;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !body; ++i) {
+        char* at = strstr(hlsl, entries[i]);
+        if (at) body = at + strlen(entries[i]);
+    }
+    if (!body) return -1;
+    char line[320];
+    const int n = snprintf(line, sizeof line,
+        "    { uint2 _s = uint2(input.position.xy * (fp_alpha.w > 0.0 ? fp_alpha.w : 1.0));\n"
+        "      uint2 _p = _s / uint2(%u, %u), _i = _s %% uint2(%u, %u);\n"
+        "      if (fp_alpha.w > 1.0 || ((%uu >> (((_p.y & 1u) * 2u + (_p.x & 1u)) * 4u + _i.y * %uu + _i.x)) & 1u) == 0u) discard; }\n",
+        sx, sy, sx, sy, mask & 0xFFFFu, sx);
+    if (n < 0 || (size_t)n >= sizeof line || len + (size_t)n + 1 > capacity) return -1;
+    memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
+    memcpy(body, line, (size_t)n);
+    return 1;
+}
+
 /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
 int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)
