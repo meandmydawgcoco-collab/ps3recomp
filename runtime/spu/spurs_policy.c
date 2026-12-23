@@ -44,6 +44,7 @@ SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0
  * from different instances must never share local store or pipeline state.
  * Each slot lock also serializes direct callers of this existing API. */
 #define SPURS_PM_INSTANCES 4
+#define SPURS_PM_LANES 8   /* SPURS_LANES_MAX (libs/spurs/spurs_lane_count.h) */
 struct PmInstance;
 struct PmSlot { SRWLOCK lock; spu_context* ctx; uint64_t data; struct PmInstance* owner;
     const uint8_t* pm; uint32_t size, wid; spu_lifted_entry_fn entry; int image_id; };
@@ -53,10 +54,10 @@ static struct PmInstance {
     uint32_t ea;
     /* SNR values posted by the PPU (sys_spu_thread_write_snr) that no resident context could take yet;
      * applied when a context for that SPU is created. Guarded by s_pm_directory_lock. */
-    uint32_t snr_val[6][2];
-    uint8_t  snr_set[6][2];
-    struct PmSlot slots[32][6];
-    spu_context* running[6];   /* context last entered on each SPU (spu_thread_ls_peer) */
+    uint32_t snr_val[SPURS_PM_LANES][2];
+    uint8_t  snr_set[SPURS_PM_LANES][2];
+    struct PmSlot slots[32][SPURS_PM_LANES];
+    spu_context* running[SPURS_PM_LANES];   /* context last entered on each SPU (spu_thread_ls_peer) */
 } s_pm_instances[SPURS_PM_INSTANCES];
 static SRWLOCK s_pm_directory_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_pm_directory_wake;
@@ -94,7 +95,7 @@ static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
  * the instance and is applied to the first context created. Returns 0, or -1 for an unknown SPU or register. */
 int spurs_policy_post_snr(uint32_t ea, uint32_t spu_num, uint32_t num, uint32_t val)
 {
-    if (spu_num >= 6 || num > 1) return -1;
+    if (spu_num >= SPURS_PM_LANES || num > 1) return -1;
     int rc = -1;
     AcquireSRWLockExclusive(&s_pm_directory_lock);
     struct PmInstance* pi = NULL;
@@ -128,7 +129,7 @@ static void policy_publish_ctx(struct PmSlot* slot, spu_context* ctx, uint32_t s
     AcquireSRWLockExclusive(&s_pm_directory_lock);
     slot->ctx = ctx;
     struct PmInstance* pi = slot->owner;
-    if (ctx && pi && spu_num < 6)
+    if (ctx && pi && spu_num < SPURS_PM_LANES)
         for (unsigned num = 0; num < 2; num++)
             if (pi->snr_set[spu_num][num]) {
                 spu_channel_write(&ctx->ch_sig_notify[num], pi->snr_val[spu_num][num]);
@@ -159,7 +160,7 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
         if (pi->retiring || pi->workload_users[wid]) {
             ReleaseSRWLockExclusive(&s_pm_directory_lock); return -1;
         }
-        for (unsigned n = 0; n < 6; n++) {
+        for (unsigned n = 0; n < SPURS_PM_LANES; n++) {
             struct PmSlot* slot = &pi->slots[wid][n];
             if (slot->ctx) {
                 spu_coh_unregister(slot->ctx);spu_mfc_release(slot->ctx);
@@ -189,7 +190,7 @@ void spurs_policy_release_instance(uint32_t ea)
         pi->retiring = 1;
         while (pi->users)
             SleepConditionVariableSRW(&s_pm_directory_wake, &s_pm_directory_lock, INFINITE, 0);
-        for (unsigned w = 0; w < 32; w++) for (unsigned n = 0; n < 6; n++) {
+        for (unsigned w = 0; w < 32; w++) for (unsigned n = 0; n < SPURS_PM_LANES; n++) {
             struct PmSlot* slot = &pi->slots[w][n];
             AcquireSRWLockExclusive(&slot->lock);
             if (slot->ctx) {
@@ -214,14 +215,14 @@ void spurs_policy_release_instance(uint32_t ea)
  * last (contexts are per workload and SPU; one runs on an SPU at a time). */
 spu_context* spu_thread_ls_peer(const spu_context* self, uint32_t spu_num)
 {
-    if (spu_num >= 6) return NULL;
+    if (spu_num >= SPURS_PM_LANES) return NULL;
     spu_context* peer = NULL;
     AcquireSRWLockShared(&s_pm_directory_lock);
     for (unsigned i = 0; i < SPURS_PM_INSTANCES && !peer; i++) {
         struct PmInstance* pi = &s_pm_instances[i];
         if (!pi->used) continue;
         for (unsigned w = 0; w < 32 && !peer; w++)
-            for (unsigned n = 0; n < 6; n++)
+            for (unsigned n = 0; n < SPURS_PM_LANES; n++)
                 if (pi->slots[w][n].ctx == self) {
                     peer = n == spu_num ? (spu_context*)self
                                         : __atomic_load_n(&pi->running[spu_num], __ATOMIC_ACQUIRE);
@@ -253,7 +254,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * once; re-entries keep LS and only refresh the entry registers and the
      * (possibly game-updated) kernel-context fields. */
     enum { SPURS_PM_MAX_WKL = 32 };   /* a CellSpurs2 has 32 workloads (slots[32][6]) */
-    if (wid >= SPURS_PM_MAX_WKL || spu_num >= 6) return -1;
+    if (wid >= SPURS_PM_MAX_WKL || spu_num >= SPURS_PM_LANES) return -1;
     struct PmSlot* resident = policy_slot(spurs_ea, wid, spu_num);
     if (!resident) return -1;
     spu_context* ctx = resident->ctx;

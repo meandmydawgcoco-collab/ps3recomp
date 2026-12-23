@@ -400,22 +400,33 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 void spu_coh_report(void (*out)(const char*))
 {
     extern uint8_t* vm_base;
-    static char lines[48][200];
+    static struct { uint32_t ea; unsigned held, stale; char who[200]; uint8_t mem[512]; } l[24];
     unsigned n = 0;
     spu_lockline_lock();
-    for (unsigned i = 0; i < s_coh_n && n < 48; i++) {
+    for (unsigned i = 0; i < s_coh_n; i++) {
         const spu_context* c = s_coh_ctxs[i];
         if (!c) continue;
         const uint32_t ea = c->resv_ea & ~127u;
-        const uint8_t* m = vm_base + ea;
-        int k = snprintf(lines[n], sizeof lines[n], "  spu %u img %d pc %05X lr %05X line %08X held %d same %d event %X/%X:", c->spu_id, c->image_id,
-                         (unsigned)c->pc, (unsigned)c->gpr[0]._u32[0], ea, c->resv_valid, ea ? !memcmp(m, c->resv_line, 128) : -1,
-                         (unsigned)c->event_status, (unsigned)c->event_mask);
-        for (int b = 0; ea && b < 32; b++) k += snprintf(lines[n] + k, sizeof lines[n] - (size_t)k, "%s%02X", b & 3 ? "" : " ", m[b]);
-        n++;
+        unsigned k = 0;
+        while (k < n && l[k].ea != ea) k++;
+        if (k == 24) continue;
+        if (k == n) { memset(&l[n], 0, sizeof l[n]); l[n].ea = ea; if (ea) memcpy(l[n].mem, vm_base + ea, 512); n++; }
+        l[k].held += c->resv_valid != 0;
+        l[k].stale += ea && c->resv_valid && memcmp(vm_base + ea, c->resv_line, 128) != 0;
+        const size_t at = strlen(l[k].who);
+        snprintf(l[k].who + at, sizeof l[k].who - at, " %05X/%05X/%X", (unsigned)c->pc, (unsigned)c->gpr[0]._u32[0], (unsigned)c->event_status);
     }
     spu_lockline_unlock();
-    for (unsigned i = 0; i < n; i++) out(lines[i]);
+    for (unsigned i = 0; i < n; i++) {
+        char t[400];
+        snprintf(t, sizeof t, "  line %08X: held by %u, stale %u, pc/lr/event%s", l[i].ea, l[i].held, l[i].stale, l[i].who);
+        out(t);
+        for (unsigned r = 0; l[i].ea && r < 512; r += 64) {
+            int k = snprintf(t, sizeof t, "    +%03X:", r);
+            for (unsigned b = 0; b < 64; b++) k += snprintf(t + k, sizeof t - (size_t)k, "%s%02X", b & 3 ? "" : " ", l[i].mem[r + b]);
+            out(t);
+        }
+    }
 }
 
 int spu_coh_is_reserved(uint32_t addr)
