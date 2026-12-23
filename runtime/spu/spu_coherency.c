@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "ps3emu/log_first.h"
 
 #ifdef __cplusplus
@@ -142,7 +143,9 @@ void spu_lockline_lock(void)
 void spu_lockline_unlock(void)
 {
 #if defined(LBP_PS5)
-    if (s_ll_spin > 0) { __atomic_store_n(&g_ll_flag, 0, __ATOMIC_RELEASE); return; }
+    /* an exchange, not a plain store: the other forms of this lock are full barriers when they let go, and a thread that
+     * then looks whether somebody waits for what it wrote must not look before the write is out */
+    if (s_ll_spin > 0) { (void)__atomic_exchange_n(&g_ll_flag, 0, __ATOMIC_SEQ_CST); return; }
 #endif
     if (pthread_mutex_unlock(&g_lockline)) abort();
 }
@@ -390,6 +393,29 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
         }
     }
     spu_lockline_unlock();
+}
+
+/* For a report of a game that stopped: every SPU context, where it is, the line it holds and whether that line still is
+ * what the context read (and its first bytes). */
+void spu_coh_report(void (*out)(const char*))
+{
+    extern uint8_t* vm_base;
+    static char lines[48][200];
+    unsigned n = 0;
+    spu_lockline_lock();
+    for (unsigned i = 0; i < s_coh_n && n < 48; i++) {
+        const spu_context* c = s_coh_ctxs[i];
+        if (!c) continue;
+        const uint32_t ea = c->resv_ea & ~127u;
+        const uint8_t* m = vm_base + ea;
+        int k = snprintf(lines[n], sizeof lines[n], "  spu %u img %d pc %05X lr %05X line %08X held %d same %d event %X/%X:", c->spu_id, c->image_id,
+                         (unsigned)c->pc, (unsigned)c->gpr[0]._u32[0], ea, c->resv_valid, ea ? !memcmp(m, c->resv_line, 128) : -1,
+                         (unsigned)c->event_status, (unsigned)c->event_mask);
+        for (int b = 0; ea && b < 32; b++) k += snprintf(lines[n] + k, sizeof lines[n] - (size_t)k, "%s%02X", b & 3 ? "" : " ", m[b]);
+        n++;
+    }
+    spu_lockline_unlock();
+    for (unsigned i = 0; i < n; i++) out(lines[i]);
 }
 
 int spu_coh_is_reserved(uint32_t addr)

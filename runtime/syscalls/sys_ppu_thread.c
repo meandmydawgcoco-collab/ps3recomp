@@ -417,6 +417,7 @@ unsigned ppu_thread_prof_pc(unsigned tid)
 /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
  * a live thread, filling tid/cia/name. Lets a host-side sampling profiler
  * iterate guest threads without depending on ppu_thread_info's layout. */
+static void* s_prof_main_ctx;
 static unsigned s_prof_main_pc = 0;   /* main guest thread: ctx lives outside the table */
 
 int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
@@ -443,6 +444,7 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
     char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
     ppu_thread_info* t = (ppu_thread_info*)p;
     int in_range = (t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX);
+    if (!in_range) s_prof_main_ctx = vctx;
     if (!in_range) { s_prof_main_pc = lr; return; }
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 0))
         fprintf(stderr, "[prof-stamp] ctx=%p base=%p in_range=%d lr=0x%X\n",
@@ -1530,3 +1532,26 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_PPU_THREAD_GET_STACK_INFORMATION, sys_ppu_thread_get_stack_information);
     lv2_syscall_register(tbl, SYS_PPU_THREAD_RENAME,              sys_ppu_thread_rename);
 }
+
+/* A thread's registers and who called whom, from its stack's back chain: for a report of a game that stopped. Read while
+ * the thread may be running, so it's only right for one that waits. */
+int ppu_prof_chain(int idx, char* out, int size)
+{
+    if (idx < 0 || idx >= PPU_THREAD_MAX) return 0;
+    const ppu_context* c = &g_ppu_threads[idx].ctx;
+    if (g_ppu_threads[idx].state == PPU_THREAD_STATE_FREE && !(idx == 0 && (c = (const ppu_context*)s_prof_main_ctx) != NULL)) return 0;
+    int n = snprintf(out, (size_t)size, "lr %X r3 %X r4 %X r26-31", (unsigned)c->lr, (unsigned)c->gpr[3], (unsigned)c->gpr[4]);
+    for (int r = 26; r < 32 && n < size - 12; r++) n += snprintf(out + n, (size_t)(size - n), " %X", (unsigned)c->gpr[r]);
+    n += snprintf(out + n, (size_t)(size - n), " calls");
+    uint32_t at = (uint32_t)c->gpr[1];
+    for (int d = 0; d < 20 && n < size - 12; d++) {
+        if (at < 0xD0000000u || at >= 0xDFFFFF00u || (at & 7)) break;   /* the threads' stacks */
+        const uint32_t up = vm_read32(at + 4);
+        if (up <= at || up - at > 0x100000u || up >= 0xDFFFFF00u) break;
+        n += snprintf(out + n, (size_t)(size - n), " %X", (unsigned)vm_read32(up + 0x14));
+        at = up;
+    }
+    return n < size;
+}
+
+uint32_t ppu_prof_gpr(int idx, int reg) { return idx > 0 && idx < PPU_THREAD_MAX ? (uint32_t)g_ppu_threads[idx].ctx.gpr[reg & 31] : 0; }

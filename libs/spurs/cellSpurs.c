@@ -1864,6 +1864,17 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
         _n++;
     }
 
+    /* SPURS_JOB_LANES=<n> (with SPURS_LANES at least n): a workload made for all of a PS3's SPUs (5 or more at once) may
+     * run on n of ours: its table of priorities has 0, "never", for the SPUs a PS3 doesn't have. */
+    { const char* e = getenv("SPURS_JOB_LANES");
+      const u32 n = e ? (u32)atoi(e) : 0u;
+      u8* prio = vm_base + attr_ea + WKATTR_PRIORITY;
+      if (n > maxc && n <= SPURS_LANES_MAX && maxc >= 5u && prio[0]) {
+          for (u32 i = 0; i < n; i++) if (!prio[i]) prio[i] = prio[0];
+          maxc = n;
+          printf("[cellSpurs] this workload may run on %u SPUs (SPURS_JOB_LANES)\n", n);
+      } }
+
     /* Forward the BE-decoded values (priority as guest EA of the 8-byte table). */
     return cellSpursAddWorkload(spurs, wid, (const void*)(uintptr_t)pm_ea,
                                pm_sz, data,
