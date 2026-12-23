@@ -4653,7 +4653,9 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
         (s_vk.depth_format != VK_FORMAT_D32_SFLOAT && s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
         return 0;
     const u32 row = d16 ? (w + 1u) & ~1u : w;      /* texels: copies want whole words */
-    const VkDeviceSize in = (VkDeviceSize)w * h * 4u, out = (VkDeviceSize)row * h * (d16 ? 2u : 4u);
+    const int st = !d16 && (s_vk.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+    const VkDeviceSize depths = (VkDeviceSize)w * h * 4u;
+    const VkDeviceSize in = depths + (st ? ((VkDeviceSize)w * h + 3u) & ~(VkDeviceSize)3u : 0u), out = (VkDeviceSize)row * h * (d16 ? 2u : 4u);
     if (vk_zc_init() || vk_zc_buffers(in, out)) return 0;
 
     /* A fresh copy each time, recycled through the snapshot pool. */
@@ -4687,8 +4689,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
     VkBufferImageCopy rd = { .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
                              .imageExtent = { w, h, 1 } };
     pvkCmdCopyImageToBuffer(cb, z->im.img, VK_IMAGE_LAYOUT_GENERAL, s_zc.in.buf, 1, &rd);
+    if (st) {           /* the stencil bytes, behind the depths */
+        rd.bufferOffset = depths;
+        rd.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        pvkCmdCopyImageToBuffer(cb, z->im.img, VK_IMAGE_LAYOUT_GENERAL, s_zc.in.buf, 1, &rd);
+    }
     vk_cmd_after_everything(cb);
-    const u32 pc[3] = { w, h, (u32)d16 };
+    const u32 pc[3] = { w, h, (u32)d16 | (st ? 2u : 0u) };
     pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_zc.pipe);
     pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_zc.pl, 0, 1, &s_zc.set, 0, NULL);
     pvkCmdPushConstants(cb, s_zc.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);

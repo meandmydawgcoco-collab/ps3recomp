@@ -561,7 +561,9 @@ int main(void)
                    !strcmp(before, hlsl));
         check_true("sample_mask_2x1", rsx_fp_apply_sample_mask(hlsl, sizeof hlsl, 2, 1, 0x5555) == 1);
         check("sample_mask_bits", hlsl, "|| ((21845u >> ");
-        check_true("sample_mask_first", strstr(hlsl, "discard; }") < strstr(hlsl, "floor(input.position.xy"));
+        check_true("sample_mask_first", strstr(hlsl, "_rsx_left_out = ") < strstr(hlsl, "floor(input.position.xy"));
+        /* ... and the pixel goes only after every texture is read. */
+        check("sample_mask_last", hlsl, "    if (_rsx_left_out) discard;\n    return ");
 
         /* Two colour exports: the PSOutput entry point. */
         put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | OUTREG(2) | INSRC(0) | END); /* MOV r2, WPOS */

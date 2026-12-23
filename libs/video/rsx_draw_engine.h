@@ -298,7 +298,7 @@ typedef struct rsx_draw_backend {
      * colour target for surface_view) whose texel is what depth_readback,
      * stored as eng_zdepth_to_guest stores it and decoded, gives.
      *  - A8R8G8B8 (0x85) of a Z24S8 zeta: R8G8B8A8, R = depth bits 15..8,
-     *    G = bits 7..0, B = 0 (the stencil byte), A = bits 23..16, with
+     *    G = bits 7..0, B = the stencil byte, A = bits 23..16, with
      *    round(depth * 0xFFFFFF) taken exactly;
      *  - DEPTH16 (0x92) of a Z16 zeta: R16 unorm of round(depth * 0xFFFF).
      * Any other format: 0. Made in command order, like
