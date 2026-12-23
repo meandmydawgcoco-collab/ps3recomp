@@ -1933,13 +1933,23 @@ int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask)
         if (at) body = at + strlen(entries[i]);
     }
     if (!body) return -1;
-    char line[320];
+    char line[384];
     const int n = snprintf(line, sizeof line,
+        "    bool _rsx_left_out;\n"
         "    { uint2 _s = uint2(input.position.xy * (fp_alpha.w > 0.0 ? fp_alpha.w : 1.0));\n"
         "      uint2 _p = _s / uint2(%u, %u), _i = _s %% uint2(%u, %u);\n"
-        "      if (fp_alpha.w > 1.0 || ((%uu >> (((_p.y & 1u) * 2u + (_p.x & 1u)) * 4u + _i.y * %uu + _i.x)) & 1u) == 0u) discard; }\n",
+        "      _rsx_left_out = fp_alpha.w > 1.0 || ((%uu >> (((_p.y & 1u) * 2u + (_p.x & 1u)) * 4u + _i.y * %uu + _i.x)) & 1u) == 0u; }\n",
         sx, sy, sx, sy, mask & 0xFFFFu, sx);
-    if (n < 0 || (size_t)n >= sizeof line || len + (size_t)n + 1 > capacity) return -1;
+    /* Left out only at the end: a pixel gone before the textures are read takes the level of detail of its three
+     * neighbours with it, and LittleBigPlanet's bubbles turned to static on some cards. */
+    static const char gone[] = "    if (_rsx_left_out) discard;\n";
+    const size_t g = sizeof gone - 1;
+    char* last = NULL;
+    for (char* p = strstr(body, "    return "); p; p = strstr(p + 1, "    return ")) last = p;
+    if (!last || n < 0 || (size_t)n >= sizeof line || len + (size_t)n + g + 1 > capacity) return -1;
+    memmove(last + g, last, len - (size_t)(last - hlsl) + 1);
+    memcpy(last, gone, g);
+    len += g;
     memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
     memcpy(body, line, (size_t)n);
     return 1;
