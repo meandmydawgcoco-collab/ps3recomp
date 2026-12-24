@@ -20,6 +20,7 @@
 #include "rsx_vertex_formats.h"
 #include "rsx_vp_decompiler.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -882,12 +883,27 @@ static void eng_churn_note(u32 kind, u32 location, u32 offset, u32 ofmt, u32 ow,
  * Only on the same sample grid, though: an antialiased target is stored at
  * sample resolution, so the same memory declared without antialiasing is a
  * different layout, and drawing it into the larger target would squeeze the
- * frame into its left part. */
+ * frame into its left part.
+ *
+ * A buffer the title shows never grows past its registered size: while
+ * LittleBigPlanet loads, a clip of its 2048x2048 sticker sheet can reach a draw
+ * ahead of the sheet's own address, with a display buffer still bound. By the
+ * rule above that buffer then stayed 2048x2048, and every other frame was shown
+ * small, in the top left corner of the window. */
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
 {
     if (!want_w) want_w = g.width;
     if (!want_h) want_h = g.height;
+    for (u32 i = 0; i < 8; i++) {
+        const eng_display_buffer* d = &g.display_buffers[i];
+        if (!d->valid || d->location != location || d->offset != offset || d->pitch != pitch ||
+            aa_grid != (1u | 1u << 8) || !d->width || !d->height)
+            continue;
+        if (want_w > d->width)  want_w = d->width;
+        if (want_h > d->height) want_h = d->height;
+        break;
+    }
 
     u32 slot = ENG_MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
@@ -2552,6 +2568,29 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      * in the top half (rsx_fp_apply_sample_mask). */
     const u32 aa_ctrl = rsx_dsp_reg(&g.rsx, 0x1D7Cu);
     const u32 sample_mask = wpos_scaled && (aa_ctrl & 1u) ? aa_ctrl >> 16 : 0xFFFFu;
+    /* Programs that tell a pixel's two samples apart, where a backend draws
+     * larger than the title (rsx_fp_apply_sample_columns). */
+    const int masked = (sample_mask & 0x3333u) != 0x3333u;
+    const u32 pixel_w = sf.clip_w / wpos_grid[0], pixel_h = sf.clip_h / wpos_grid[1];
+    u32 columns[2] = { 0, 0 };          /* raw samples, other pictures of the screen */
+    if (!fixed && g.be->target_pixel && pixel_w && pixel_h && wpos_grid[1] == 1u &&
+        wpos_grid[0] == (masked ? 2u : 1u)) {
+        const float quarter = 0.25f / (float)pixel_w;
+        int steps = 0;
+        for (u32 i = 0; i < g.fp_constants.count * 4u && !steps; i++) {
+            const float v = fabsf(((const float*)g.fp_constants.values)[i]);
+            steps = v > quarter * 0.99f && v < quarter * 1.01f;
+        }
+        for (u32 u = 0; steps && u < RSX_DSP_NUM_TEXTURES; u++) {
+            if (!(sampled_units & ~(cube_mask | vol_mask | shadow_mask) & (1u << u))) continue;
+            rsx_dsp_texture t;
+            eng_get_texture(u, &t);
+            if (!t.enabled || !(t.format & RSX_TEX_FMT_LINEAR) || !t.height) continue;
+            if (t.width == pixel_w * 2u && t.height == pixel_h) columns[0] |= 1u << u;
+            else if (t.width * pixel_h == t.height * pixel_w) columns[1] |= 1u << u;
+        }
+        if (!columns[0]) columns[1] = 0;
+    }
 
     /* Identity: the vertex program's own bytes, the fragment program's
      * STRUCTURE (its inline constants are hoisted into the buffered block, so
@@ -2585,6 +2624,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
         if (sample_mask != 0xFFFFu) key = eng_fnv1a(&sample_mask, sizeof sample_mask, key);
+        if (columns[0]) {
+            key = eng_fnv1a(columns, sizeof columns, key);
+            key = eng_fnv1a(&pixel_w, sizeof pixel_w, key);
+        }
     }
     if (point_key) key = eng_fnv1a(&point_key, sizeof point_key, key);
     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
@@ -2639,6 +2682,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
                                                 (const u32 (*)[3])unnorm_dim, cube_mask,
                                                 vol_mask) < 0)
+            fi = -1;
+        if (fi > 0 && columns[0] &&
+            rsx_fp_apply_sample_columns(s_ps_hlsl, sizeof s_ps_hlsl, pixel_w, masked,
+                                        columns[0], columns[1]) < 0)
             fi = -1;
         if (fi > 0 && srgb_output &&
             rsx_fp_apply_srgb_output(s_ps_hlsl, sizeof s_ps_hlsl) < 0)

@@ -4066,19 +4066,23 @@ static char* vk_eng_scaled_wpos(const char* hlsl)
     static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n", "main(PSInput input) {\n" };
     if (!strstr(hlsl, "_rsx_wpos(input.position)") || !strstr(hlsl, "float4 fp_alpha;")) return NULL;
     const size_t n = strlen(hlsl);
-    char* out = (char*)malloc(n + 256u);
+    char* out = (char*)malloc(n + 384u);
     if (!out) return NULL;
     const char* at = strstr(hlsl, grid);
     if (at) {
         unsigned sx = 1, sy = 1;
         const char* end = strchr(at, '\n');
+        char place[160];
         /* one that leaves samples out steps from sample to sample at any size */
         const int by_sample = strstr(hlsl, "uint2 _s = uint2(input.position.xy") != NULL;
         if (!end || sscanf(at + sizeof grid - 1, "%u, %u", &sx, &sy) != 2) { free(out); return NULL; }
         const int k = sprintf(out + (at - hlsl),
             "input.position.xy = fp_alpha.w == 1.0 ? floor(input.position.xy / float2(%u, %u)) + 0.50390625 "
-            ": %sinput.position.xy * fp_alpha.w / float2(%u, %u)%s;", sx, sy, by_sample ? "floor(" : "", sx, sy,
-            by_sample ? ") + 0.50390625" : "");
+            ": %s;", sx, sy,
+            !by_sample ? (sprintf(place, "input.position.xy * fp_alpha.w / float2(%u, %u)", sx, sy), place)
+            : sy == 1u ? (sprintf(place, "float2(floor(input.position.x * fp_alpha.w / %u) + 0.50390625, "
+                                         "input.position.y * fp_alpha.w)", sx), place)
+            : (sprintf(place, "floor(input.position.xy * fp_alpha.w / float2(%u, %u)) + 0.50390625", sx, sy), place));
         memcpy(out, hlsl, (size_t)(at - hlsl));
         strcpy(out + (at - hlsl) + k, end);
         return out;

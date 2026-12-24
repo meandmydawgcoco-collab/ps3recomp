@@ -565,6 +565,20 @@ int main(void)
         /* ... and the pixel goes only after every texture is read. */
         check("sample_mask_last", hlsl, "    if (_rsx_left_out) discard;\n    return ");
 
+        /* A program that tells the two samples apart, drawn larger than the title. */
+        rsx_fp_decompile_buffered_ex(prog + 16, 16, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        memcpy(before, hlsl, sizeof hlsl);
+        check_true("sample_columns_none", rsx_fp_apply_sample_columns(hlsl, sizeof hlsl, 1280, 0, 0, 1) == 0 &&
+                                          !strcmp(before, hlsl));
+        check_true("sample_columns", rsx_fp_apply_sample_columns(hlsl, sizeof hlsl, 1280, 0, 1, 0) == 1);
+        check("sample_columns_place", hlsl, "float _rsx_off = input.position.x - ");
+        check("sample_columns_fetch", hlsl, "_rsx_pixel0(");
+        check("sample_columns_fetch_end", hlsl, ").xy, _rsx_at)");
+        rsx_fp_decompile_buffered_ex(prog + 16, 16, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_true("sample_columns_masked", rsx_fp_apply_sample_columns(hlsl, sizeof hlsl, 1280, 1, 1, 0) == 1);
+        check("sample_columns_masked_fetch", hlsl, "_rsx_half0((");
+        check("sample_columns_masked_end", hlsl, ").xy, _rsx_at)");
+
         /* Two colour exports: the PSOutput entry point. */
         put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | OUTREG(2) | INSRC(0) | END); /* MOV r2, WPOS */
         put_word(prog + 28, 0);

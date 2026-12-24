@@ -1342,6 +1342,25 @@ static void test_readback(void)
     engine_down();
 }
 
+/* A clip larger than the display buffer it reaches (another target's, set
+ * ahead of that target's address) leaves the buffer at its registered size. */
+static void test_display_buffer_keeps_size(void)
+{
+    engine_up();
+    m(M_COLOR_A_PITCH, 1024u);
+    rsx_draw_engine_set_display_buffer(0, RSX_LOCATION_LOCAL, 0x40000, 1024, 256, 256);
+    draw_triangle();
+    const u32 shown = stub.bound_rt[0];
+    m(M_SURFACE_CLIP_H, 512u << 16);
+    m(M_SURFACE_CLIP_V, 512u << 16);
+    draw_triangle();
+    CHECK(stub.bound_rt[0] == shown, "a larger clip draws into the same display buffer");
+    rsx_draw_engine_set_display_buffer(0, RSX_LOCATION_LOCAL, 0x90000, 1024, 256, 256);
+    draw_triangle();
+    CHECK(stub.bound_rt[0] != shown, "a target that is not shown still grows with its clip");
+    engine_down();
+}
+
 static void test_queued_flip_buffer(void)
 {
     engine_up();
@@ -3068,6 +3087,7 @@ int main(int argc, char** argv)
     test_custom_guest_mapping();
     test_polygon_offset();
     test_queued_flip_buffer();
+    test_display_buffer_keeps_size();
     test_transfer_coherence();
     test_tiled_main_memory();
     test_tiled_fetches();

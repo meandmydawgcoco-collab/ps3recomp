@@ -110,6 +110,17 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
  * patched, 0 when the mask covers every sample, or -1 without mutation. */
 int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask);
 
+/* A program that tells the two samples of a pixel apart, on a target held at
+ * more than the title's size (sx 2, sy 1; masked: it draws into such a target
+ * itself and leaves one of the samples out). Its samples are then several host
+ * columns wide, and a step of a quarter pixel from anywhere but the middle of
+ * the pixel lands in the wrong one: the program is run at the pixel's middle,
+ * as the RSX runs it, and every host column then takes its own place inside
+ * the sample it asked for. `raw` are the units that hold raw samples of a
+ * pixel_w wide picture, `screen` other pictures of the screen. 1 = applied,
+ * 0 = not such a program, -1 = no room or not the decompiler's text. */
+int rsx_fp_apply_sample_columns(char* hlsl, u32 capacity, u32 pixel_w, int masked, u32 raw, u32 screen);
+
 /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a
  * half float and X32/W32Z32Y32X32 use a 32-bit float. */
