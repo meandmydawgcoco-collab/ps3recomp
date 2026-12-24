@@ -1955,6 +1955,119 @@ int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask)
     return 1;
 }
 
+/* See the header. The two samples of a pixel are neighbours s host columns
+ * wide each, column c belonging to sample floor((c + 0.5) / s), the rule of
+ * rsx_fp_apply_sample_mask, so that it holds at one and a half times the size,
+ * where they are one and two columns wide. _rsx_half reads sample n of a pixel
+ * at the place `at` (0..1) of it: from the sample's own columns where they lie
+ * there, else between its last one and the first of the same sample a pixel
+ * on. _rsx_pixel is the fetch of a program that puts the two together: glass
+ * lies in the first with its cover in A, over the scene in the second; where A
+ * is the same in both, and not full, they hold one scene, read across the two. */
+static const char kSampleFetch[] =
+    "float4 _rsx_half%u(float2 uv, float at) {\n"
+    "    float2 d; rsx_tex[%u].GetDimensions(d.x, d.y);\n"
+    "    float s = d.x / %u.0;\n"
+    "    if (s < 1.01) return rsx_tex[%u].SampleLevel(rsx_samp[%u], uv, 0.0);\n"
+    "    float n = floor(uv.x * %u.0 + 0.0078125), x = (floor(n * 0.5) + at) * 2.0 * s;\n"
+    "    float a = ceil(n * s - 0.5001) + 0.5, b = ceil((n + 1.0) * s - 0.5001) - 0.5;\n"
+    "    if (x < a) { b = a; a = ceil((n - 1.0) * s - 0.5001) - 0.5; }\n"
+    "    else if (x > b) { a = b; b = ceil((n + 2.0) * s - 0.5001) + 0.5; }\n"
+    "    else a = b = x;\n"
+    "    float4 v = rsx_tex[%u].SampleLevel(rsx_samp[%u], float2(a / d.x, uv.y), 0.0);\n"
+    "    if (a == b) return v;\n"
+    "    return lerp(v, rsx_tex[%u].SampleLevel(rsx_samp[%u], float2(b / d.x, uv.y), 0.0), (x - a) / (b - a));\n"
+    "}\n"
+    "float4 _rsx_pixel%u(float2 uv, float at) {\n"
+    "    float2 d; rsx_tex[%u].GetDimensions(d.x, d.y);\n"
+    "    if (d.x < %u.0 * 1.01) return rsx_tex[%u].SampleLevel(rsx_samp[%u], uv, 0.0);\n"
+    "    float p = floor((uv.x * %u.0 + 0.0078125) * 0.5);\n"
+    "    float4 own = rsx_tex[%u].SampleLevel(rsx_samp[%u], float2((p + at) * 2.0 / %u.0, uv.y), 0.0);\n"
+    "    float a = _rsx_half%u(float2((p * 2.0 + 0.5) / %u.0, uv.y), at).w;\n"
+    "    float b = _rsx_half%u(float2((p * 2.0 + 1.5) / %u.0, uv.y), at).w;\n"
+    "    if (a < 0.99 && max(abs(own.w - a), abs(own.w - b)) < 0.006) return own;\n"
+    "    return _rsx_half%u(uv, at);\n"
+    "}\n";
+
+int rsx_fp_apply_sample_columns(char* hlsl, u32 capacity, u32 pixel_w, int masked, u32 raw, u32 screen)
+{
+    static const char* const entries[] = { "PSOutput main(PSInput input) {\n",
+                                           "float4 main(PSInput input) : SV_TARGET {\n" };
+    if (!hlsl || !capacity || !pixel_w) return -1;
+    if (!raw || !strstr(hlsl, "float4 fp_alpha;")) return 0;
+    if (!masked && strstr(hlsl, "_rsx_wpos(input.position)")) return 0;
+
+    static char helpers[32768];
+    size_t h = 0;
+    int fetches = 0;
+    for (u32 u = 0; u < 16; u++) {
+        const int is_raw = (raw >> u) & 1u;
+        if (!is_raw && !((screen >> u) & 1u)) continue;
+        /* rsx_tex[u].Sample(rsx_samp[u], uv) */
+        char needles[2][40], call[64];
+        snprintf(needles[0], sizeof needles[0], "rsx_tex[%u].Sample(rsx_samp[%u], ", u, u);
+        snprintf(needles[1], sizeof needles[1], "rsx_tex%u.Sample(rsx_samp[%u], ", u, u);
+        if (strstr(hlsl, needles[1])) continue;
+        if (is_raw) snprintf(call, sizeof call, "_rsx_%s%u(", masked ? "half" : "pixel", u);
+        else        snprintf(call, sizeof call, "rsx_tex[%u].SAMPLE(rsx_samp[%u], ", u, u);
+        char after[64];
+        if (is_raw) snprintf(after, sizeof after, ", _rsx_at");
+        else        snprintf(after, sizeof after, " + float2((_rsx_at - 0.5) / %u.0, 0.0)", pixel_w);
+        const size_t from = strlen(needles[0]), to = strlen(call), a = strlen(after);
+        int n = 0;
+        for (char* at; (at = strstr(hlsl, needles[0])) != NULL; n++) {
+            char* p = at + from;
+            for (int depth = 1; *p; p++) {
+                if (*p == '(') depth++;
+                else if (*p == ')' && !--depth) break;
+            }
+            const size_t len = strlen(hlsl);
+            if (*p != ')' || len + a + to + 1 > capacity) return -1;
+            memmove(p + a, p, len - (size_t)(p - hlsl) + 1);
+            memcpy(p, after, a);
+            memmove(at + to, at + from, strlen(at + from) + 1);
+            memcpy(at, call, to);
+        }
+        for (char* q = hlsl; !is_raw && (q = strstr(q, "].SAMPLE(")) != NULL; ) memcpy(q, "].Sample(", 9);
+        if (!is_raw || !n) continue;
+        fetches += n;
+        const u32 w = pixel_w * 2u;
+        h += (size_t)snprintf(helpers + h, sizeof helpers - h, kSampleFetch, u, u, w, u, u, w, u, u, u, u,
+                              u, u, w, u, u, w, u, u, w, u, w, u, w, u);
+        if (h >= sizeof helpers) return -1;
+    }
+    if (!fetches) return 0;
+
+    char* entry = NULL;
+    size_t entry_len = 0;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !entry; ++i)
+        if ((entry = strstr(hlsl, entries[i])) != NULL) entry_len = strlen(entries[i]);
+    if (!entry) return -1;
+    char top[1024];
+    size_t n = (size_t)snprintf(top, sizeof top,
+        "    float _rsx_px = fp_alpha.w > 0.0 ? fp_alpha.w : 1.0;\n"
+        "    float _rsx_at = frac(input.position.x * _rsx_px%s);\n", masked ? " * 0.5" : "");
+    if (!masked) {
+        n += (size_t)snprintf(top + n, sizeof top - n,
+            "    float _rsx_off = input.position.x - (floor(input.position.x * _rsx_px) + 0.5) / _rsx_px;\n");
+        for (u32 t = 0; t < 8; t++) {
+            char tc[24];
+            snprintf(tc, sizeof tc, "(input.tc%u)", t);
+            if (strstr(hlsl, tc))
+                n += (size_t)snprintf(top + n, sizeof top - n,
+                    "    input.tc%u -= ddx(input.tc%u) * _rsx_off;\n", t, t);
+        }
+    }
+    const size_t len = strlen(hlsl);
+    if (n >= sizeof top || len + n + h + 1 > capacity) return -1;
+    char* body = entry + entry_len;
+    memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
+    memcpy(body, top, n);
+    memmove(entry + h, entry, len + n - (size_t)(entry - hlsl) + 1);
+    memcpy(entry, helpers, h);
+    return 1;
+}
+
 /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
 int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)
