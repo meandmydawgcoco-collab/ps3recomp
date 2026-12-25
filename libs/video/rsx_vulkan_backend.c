@@ -2582,14 +2582,27 @@ static void vk_fps_report(int final)
             r.display_fps, r.guest_fps, r.average_ms, r.p95_ms, r.worst_ms, r.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
 }
 
+/* PS3RECOMP_VK_DUMP_DIV=N: every Nth pixel each way. Written beside and renamed, so a reader never sees half of one. */
 static void vk_dump_ppm(const unsigned char* rgba)
 {
-    FILE* f = fopen(s_vk.dump_path, "wb");
-    if (!f) { VK_LOG("cannot open %s for the frame dump\n", s_vk.dump_path); return; }
-    fprintf(f, "P6\n%u %u\n255\n", s_vk.out_w, s_vk.out_h);
-    for (size_t i = 0; i < (size_t)s_vk.out_w * s_vk.out_h; i++)
-        fwrite(rgba + i * 4, 1, 3, f);
-    fclose(f);
+    static u32 div = 0;
+    if (!div) { const char* e = getenv("PS3RECOMP_VK_DUMP_DIV"); div = e && atoi(e) > 0 ? (u32)atoi(e) : 1u; }
+    char tmp[600]; snprintf(tmp, sizeof tmp, "%s.part", s_vk.dump_path);
+    const u32 w = s_vk.out_w / div, h = s_vk.out_h / div;
+    unsigned char* row = (unsigned char*)malloc((size_t)w * 3u + 1u);
+    FILE* f = row ? fopen(tmp, "wb") : NULL;
+    if (!f) { free(row); VK_LOG("cannot open %s for the frame dump\n", tmp); return; }
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    for (u32 y = 0; y < h; y++) {
+        const unsigned char* p = rgba + (size_t)y * div * s_vk.out_w * 4u;
+        for (u32 x = 0; x < w; x++, p += (size_t)div * 4u) { row[x*3u] = p[0]; row[x*3u+1u] = p[1]; row[x*3u+2u] = p[2]; }
+        fwrite(row, 3, w, f);
+    }
+    fclose(f); free(row);
+#ifdef _WIN32
+    remove(s_vk.dump_path);
+#endif
+    rename(tmp, s_vk.dump_path);
 }
 
 /* ---------------------------------------------------------------------------
@@ -4339,6 +4352,11 @@ static char* vk_eng_scaled_wpos(const char* hlsl)
     return out;
 }
 
+/* Debugging: every draw of the next frame, to a file (rsx_vulkan_debug_frame). */
+static char s_fdump_path[512];
+static volatile int s_fdump_want;
+static FILE* s_fdump;
+void rsx_vulkan_debug_frame(const char* path) { snprintf(s_fdump_path, sizeof s_fdump_path, "%s", path); s_fdump_want = 1; }
 static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                   const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
                                   u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
@@ -4356,6 +4374,9 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
     u32 slot = VK_ENG_MAX_PIPE;
     for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) if (!s_epipe[i].used) { slot = i; break; }
+    { static const char* d = (const char*)-1; if (d == (const char*)-1) d = getenv("LBP_DUMP_SHADERS");
+      if (d) { char p[600]; snprintf(p, sizeof p, "%s/%03u.hlsl", d, (unsigned)slot + 1u); FILE* f = fopen(p, "wb");
+               if (f) { fprintf(f, "%s\n//////// PS\n%s", vs_hlsl, ps_hlsl); fclose(f); } } }
     if (slot == VK_ENG_MAX_PIPE) {
         if (!(s_e2.warned & 128u)) {
             VK_LOG("engine: pipeline table full (%u), draws will drop\n", (unsigned)VK_ENG_MAX_PIPE);
@@ -5250,6 +5271,12 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
     if (!P->used || stride != P->stride) return;
+    if (s_fdump) {
+        u32 h[8] = { 0x57415244u, s_e2.pipeline, vertex_count, stride, indices ? index_count : 0, s_e2.vs_bytes, s_eng_bound.rt[0], s_eng_bound.depth };
+        fwrite(h, 4, 8, s_fdump); fwrite(vertices, stride, vertex_count, s_fdump);
+        if (h[4]) fwrite(indices, 4, h[4], s_fdump);
+        fwrite(s_e2.ucpu, 1, h[5], s_fdump);
+    }
 
     /* Targets: every member of a set is target A's size (engine contract). */
     const u32 n = s_eng_bound.nrt;
@@ -5825,6 +5852,8 @@ void rsx_vulkan_backend_present(void)
 void rsx_vulkan_backend_present_begin(void)
 {
     if (!s_vk.device) return;
+    if (s_fdump) { fclose(s_fdump); s_fdump = NULL; }
+    else if (s_fdump_want) { s_fdump_want = 0; s_fdump = fopen(s_fdump_path, "wb"); }
     s_vk.present_split = 1;
     if (s_vk.eng_active) rsx_draw_engine_present();
     else                 vk_cb_present(&s_vk, 0);

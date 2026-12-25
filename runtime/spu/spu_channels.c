@@ -1752,10 +1752,23 @@ static void spu_report_cross_image(uint32_t addr, int want, int got)
             "issue #59.\n", addr, want, got);
 }
 
+/* Debugging: images the resolver pretends have no lift, so the interpreter runs them.
+ * Changeable while the title runs (spu_debug_interp_images); empty = no effect. */
+static uint8_t s_interp_image[512];
+static int s_interp_any;
+void spu_debug_interp_images(const uint8_t* on, int n)
+{
+    for (int i = 0; i < 512; i++) s_interp_image[i] = i < n ? on[i] : 0;
+    s_interp_any = 1;
+    int save = s_reg_image; s_reg_image = 0x7FFFFF;
+    spu_register_function(0x3FFFC, NULL);   /* a new count: every remembered answer is dropped */
+    s_reg_image = save;
+}
 spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
 {
     /* Match the context's active image; image_id 0 (context or entry) matches
      * any, for back-compat with single-image contexts. */
+    if (s_interp_any && (unsigned)image_id < 512u && s_interp_image[image_id]) return NULL;
     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
         const spu_reg_entry* e = &s_registry[n - 1];
         if (e->addr == addr &&
@@ -2289,9 +2302,30 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
                 ea, size, os, on, ns, nn); }
 }
 
+/* Debugging: every transfer with its bytes, to a file (spu_dmalog_open; NULL closes it).
+ * Record: put, overlay, image, pc, ea, lsa, size, context number (8 native words), then the bytes. */
+void* volatile g_spu_dmalog;
+static atomic_flag s_dmalog_lock = ATOMIC_FLAG_INIT;
+void spu_dmalog_open(const char* path)
+{
+    while (atomic_flag_test_and_set(&s_dmalog_lock)) {}
+    if (g_spu_dmalog) { fclose((FILE*)g_spu_dmalog); g_spu_dmalog = NULL; }
+    if (path) { FILE* f = fopen(path, "wb"); if (f) setvbuf(f, NULL, _IOFBF, 1 << 22); g_spu_dmalog = f; }
+    atomic_flag_clear(&s_dmalog_lock);
+}
+void spu_dmalog(const spu_context* c, uint32_t ea, uint32_t lsa, uint32_t size, int put)
+{
+    uint32_t h[8] = { (uint32_t)put, (uint32_t)c->resident_ovl, (uint32_t)c->image_id, c->pc, ea, lsa, size,
+                      (uint32_t)((uintptr_t)c >> 4) };
+    if (lsa + size > SPU_LS_SIZE || c->image_id != 100 || (getenv("LBP_DMALOG_OVL") ? (int)c->resident_ovl != atoi(getenv("LBP_DMALOG_OVL")) : c->resident_ovl == 287)) return;
+    while (atomic_flag_test_and_set(&s_dmalog_lock)) {}
+    if (g_spu_dmalog) { fwrite(h, 4, 8, (FILE*)g_spu_dmalog); fwrite(c->ls + lsa, 1, size, (FILE*)g_spu_dmalog); }
+    atomic_flag_clear(&s_dmalog_lock);
+}
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+    if (g_spu_dmalog) spu_dmalog(ctx, ea, lsa, size, 0);
     spu_ovl_dump(ctx, ea, lsa, ls, size);
     for (unsigned slot = 0; slot < 4; ++slot) {
         if (!ctx->resident_code[slot].image_id) continue;
@@ -2307,6 +2341,18 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             }
         }
     }
+#if defined(LBP_PS5)
+    /* A job module's first bytes replaced: by another module while one runs, or by something that is none. */
+    if (ctx->resident_ovl >= 200 && lsa <= 0x4000u && lsa + size > 0x4000u) {
+        extern int spu_overlay_match_sig(const uint8_t hdr[16]);
+        const int now = lsa == 0x4000u && size >= 16u ? spu_overlay_match_sig(ls) : 0;
+        if (!now || size < 512u || ctx->pc >= 0x4000u) {
+            static int _n = 0; if (PS3_LOG_FIRST(_n, 40))
+                fprintf(stderr, "[spu-ovl] odd code load: ea=0x%08X -> LS 0x%05X size=%u is %d over %d, img=%d pc=0x%05X lr=0x%05X depth=%d\n",
+                        ea, lsa, size, now, ctx->resident_ovl, ctx->image_id, ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK, (int)ctx->host_depth);
+        }
+    }
+#endif
     int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
     /* Invalidate destination code/residency above even for an unrelated EA.
      * Acquire count before the signature flag: if this snapshot contains a

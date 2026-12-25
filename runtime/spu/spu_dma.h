@@ -289,6 +289,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
 #if defined(LBP_PS5)
     if (__builtin_expect(mfc_transfer_fast(spu, lsa, ea, size, cmd), 1)) return 0;
 #endif
+    { extern void* volatile g_spu_dmalog; extern void spu_dmalog(const spu_context*, uint32_t, uint32_t, uint32_t, int);
+      if (g_spu_dmalog && mfc_is_put(cmd)) spu_dmalog(spu, (uint32_t)ea, lsa & SPU_LS_MASK, size, 1); }
     { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
       if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
                         s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }

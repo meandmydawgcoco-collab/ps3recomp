@@ -401,7 +401,8 @@ void spu_coh_report(void (*out)(const char*))
 {
     extern uint8_t* vm_base;
     static struct { uint32_t ea; unsigned held, stale; char who[200]; uint8_t mem[512]; } l[24];
-    unsigned n = 0;
+    unsigned n = 0, nb = 0;
+    const spu_context* busy[4];
     spu_lockline_lock();
     for (unsigned i = 0; i < s_coh_n; i++) {
         const spu_context* c = s_coh_ctxs[i];
@@ -415,6 +416,35 @@ void spu_coh_report(void (*out)(const char*))
         l[k].stale += ea && c->resv_valid && memcmp(vm_base + ea, c->resv_line, 128) != 0;
         const size_t at = strlen(l[k].who);
         snprintf(l[k].who + at, sizeof l[k].who - at, " %05X/%05X/%X", (unsigned)c->pc, (unsigned)c->gpr[0]._u32[0], (unsigned)c->event_status);
+        if (c->pc >= 0x4000u && nb < 4) busy[nb++] = c;
+    }
+    /* a context inside a job's code: which module the runtime takes it for, which one is really there, its registers.
+     * Under the lock, so that it can't be unregistered meanwhile; it may still run on. */
+    for (unsigned i = 0; i < nb; i++) {
+        extern int spu_overlay_match_sig(const uint8_t hdr[16]);
+        const spu_context* c = busy[i];
+        char t[400];
+        snprintf(t, sizeof t, "  job %p: image %d, overlay %d, module at 4000 is %d, task %d, depth %d, returns to %05X, transfer %p",
+                 (const void*)c, c->image_id, c->resident_ovl, spu_overlay_match_sig(&c->ls[0x4000]), c->resident_task, (int)c->host_depth,
+                 (unsigned)c->drain_ret_pc,
+#if defined(LBP_PS5)
+                 (void*)c->tramp_fn
+#else
+                 (void*)0   /* kept per thread there */
+#endif
+                 );
+        out(t);
+        for (unsigned r = 0; r < 128; r += 8) {
+            int k = snprintf(t, sizeof t, "    r%u:", r);
+            for (unsigned b = 0; b < 8; b++) k += snprintf(t + k, sizeof t - (size_t)k, " %08X", (unsigned)c->gpr[r + b]._u32[0]);
+            out(t);
+        }
+        for (unsigned r = 0; r < 256; r += 32) {   /* the stack, for the callers */
+            const uint32_t sp = ((c->gpr[1]._u32[0] & 0x3FFF0u) + r) & 0x3FFE0u;
+            int k = snprintf(t, sizeof t, "    stack %05X:", sp);
+            for (unsigned b = 0; b < 32; b++) k += snprintf(t + k, sizeof t - (size_t)k, "%s%02X", b & 3 ? "" : " ", c->ls[sp + b]);
+            out(t);
+        }
     }
     spu_lockline_unlock();
     for (unsigned i = 0; i < n; i++) {
