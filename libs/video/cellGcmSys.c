@@ -1251,8 +1251,41 @@ static struct {
 
 static struct {
     u32 src_dma, dst_surf, fmt, op, clip_pt, clip_sz, out_pt, out_sz;
-    u32 ds_dx, dt_dy, in_sz, in_fmt, in_off, in_uv;
+    u32 ds_dx, dt_dy, in_sz, in_fmt, in_off, in_uv, in_kept;
 } s_nv3089;
+
+/* A transfer's source kept as it was when the title wrote the command (cellGcm_keep_transfer_source): a title that
+ * rewrites the source right after, trusting the RSX to have read it by then, otherwise has next frame's bytes copied
+ * into this frame when the walker comes late. The command names its copy in the low bits of its source offset. */
+static int gcm_rect_tiled(int local, u32 offset, u32 pitch, u32 rows);
+#define GCM_KEPT_N 8u
+static struct { u8* bytes; u32 cap, off, n; } s_gcm_kept[GCM_KEPT_N];
+static u32 s_gcm_kept_next;
+int cellGcm_keep_transfer_source(u32 context_ea)
+{
+    extern u8* vm_base;
+    const u32 cur = vm_read32(context_ea + 8u), begin = vm_read32(context_ea);
+    for (u32 back = 5u; back <= 64u && cur - back * 4u >= begin && cur > back * 4u; back++) {
+        const u32 at = cur - back * 4u;
+        if ((vm_read32(at) & 0x1FFC1FFCu) != 0x00100400u) continue;      /* 4 words from NV3089's IN_SIZE */
+        const u32 sub = (vm_read32(at) >> 13) & 7u;
+        if (sub != 6u && sub != 7u) continue;
+        const u32 h = vm_read32(at + 4u) >> 16, pitch = vm_read32(at + 8u) & 0xFFFFu, off = vm_read32(at + 12u);
+        const u32 n = h * pitch, src = cellGcmResolveLocated(0, off);
+        if ((off & 15u) || !n || n > 0x400000u || !src || gcm_rect_tiled(0, off, pitch, h)) return 0;
+        const u32 k = s_gcm_kept_next++ % GCM_KEPT_N;
+        if (s_gcm_kept[k].cap < n) {
+            u8* p = (u8*)realloc(s_gcm_kept[k].bytes, n);
+            if (!p) return 0;
+            s_gcm_kept[k].bytes = p; s_gcm_kept[k].cap = n;
+        }
+        memcpy(s_gcm_kept[k].bytes, vm_base + src, n);
+        s_gcm_kept[k].off = off; s_gcm_kept[k].n = n;
+        vm_write32(at + 12u, off | (k + 1u));
+        return 1;
+    }
+    return 0;
+}
 
 /* NV309E "swizzled surface" -- the destination object for a scaled-image blit
  * whose target is a swizzled (Morton-ordered) texture rather than a linear
@@ -1477,6 +1510,8 @@ static void nv3089_blit(void)
          * frame, and the two byte swaps would cancel anyway. */
         { extern u8* vm_base;
           const u8* sbase = vm_base + src2;
+          if (s_nv3089.in_kept && !stiled && s_gcm_kept[s_nv3089.in_kept - 1u].n >= in_pitch * out_h)
+              sbase = s_gcm_kept[s_nv3089.in_kept - 1u].bytes;
           u8* dbase = vm_base + dst2;
           for (u32 y = 0; y < out_h; y++) {
               u64 sv = nv3089_origin(v0b) + (u64)y * s_nv3089.dt_dy;
@@ -1492,6 +1527,7 @@ static void nv3089_blit(void)
                          srow + (u32)(su >> 20) * 4, 4);
               }
           } }
+        rsx_draw_engine_bytes_moved(RSX_LOCATION_LOCAL, s_nv309e.offset, out_w * out_h * 4u);
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1621,6 +1657,9 @@ static void nv3089_blit(void)
             else               vm_write8(d, vm_read8(s));
         }
     }
+    if (rsx_draw_engine_enabled())
+        rsx_draw_engine_bytes_moved(dst_local ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN,
+                                    s_gcm2d.dst_offset + out_y * dst_pitch + out_x * bpp, dst_pitch * out_h);
     if (bpp == 4) {
         const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
@@ -1740,7 +1779,12 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
         case 0x031C: s_nv3089.dt_dy     = data; return;
         case 0x0400: s_nv3089.in_sz     = data; return;
         case 0x0404: s_nv3089.in_fmt    = data; return;
-        case 0x0408: s_nv3089.in_off    = data; return;
+        case 0x0408: {
+            const u32 k = data & 15u;
+            const int kept = k && k <= GCM_KEPT_N && s_gcm_kept[k - 1u].n && s_gcm_kept[k - 1u].off == (data & ~15u);
+            s_nv3089.in_kept = kept ? k : 0u;
+            s_nv3089.in_off  = kept ? data & ~15u : data;
+            return; }
         case 0x040C: s_nv3089.in_uv     = data; nv3089_blit(); return;
         }
         return;
