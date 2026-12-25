@@ -347,6 +347,10 @@ typedef struct rsx_draw_backend {
      * below 1 where the backend draws larger than the title asks for. It goes
      * to the fragment program in fp_alpha.w; without it that stays 0. */
     float (*target_pixel)(void* user, u32 surface);
+    /* Optional. Copy a colour target's pixels into guest memory (as A,R,G,B
+     * bytes, `pitch` apart) once the GPU has drawn them, without waiting for
+     * it here. Nonzero when it was taken. */
+    int (*store_later)(void* user, u32 surface, u32 w, u32 h, u8* guest, u32 pitch);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -409,6 +413,9 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
  * out with the same pitch take part; anything else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+/* A 2D transfer stored bytes in [offset, offset + bytes): cached textures there are checked in full at their next use,
+ * in this frame too, instead of when their turn comes. */
+void rsx_draw_engine_bytes_moved(u32 location, u32 offset, u32 bytes);
 
 /* --- test hooks ---------------------------------------------------------- */
 

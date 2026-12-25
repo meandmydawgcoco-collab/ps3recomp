@@ -123,6 +123,7 @@ typedef struct {
     u32 feedback;          /* last immutable own-target copy, engine-owned */
     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
+    u64 stored_serial;      /* the write eng_store_small last sent to memory  */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
@@ -1651,6 +1652,15 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
  * cache full evicts the least recently used entry rather than returning
  * nothing: returning white "made the recovered orphanage render as flat
  * green/black geometry" (rsx_live_draw.c:2326-2334). */
+/* PS3RECOMP_ENG_TEXCHANGE_LOG=<file>: every cached texture whose bytes were found changed. Debugging only. */
+static void eng_tex_change_note(const eng_texture* e, u32 span, u64 sparse)
+{
+    static FILE* f; static int st;
+    if (!st) { const char* n = getenv("PS3RECOMP_ENG_TEXCHANGE_LOG"); st = n && (f = fopen(n, "wb")) ? 1 : 2; }
+    if (st == 1) fprintf(f, "%u loc %u off %08X fmt %02X %ux%u span %u %s draws %u\n", g.frames, e->location, e->offset, e->format, e->width, e->height, span,
+                         sparse != e->sparse_hash ? "sparse" : "FULLONLY", g.guest_draws);
+}
+
 static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                             u32 levels, u32 pitch, int cube, u32 remap, u32 depth)
 {
@@ -1711,6 +1721,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
             if (readable) e->sparse_hash = sparse;
             e->last_hash_frame = g.frames;
             if (readable && hash != e->content_hash) {
+                eng_tex_change_note(e, span, sparse);
                 /* In place when the backend orders the upload after the draws
                  * that sampled the old bytes; a volume keeps create-and-swap,
                  * and so does a different mip count (the key does not hold it,
@@ -1783,6 +1794,21 @@ static void eng_textures_touch(u32 location, u32 offset, u32 bytes)
             e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;   /* hash it all */
             e->rewritten = 1;
         }
+    }
+}
+
+/* LittleBigPlanet keeps a 256x256 table of where each sticker tile is in its 2048x2048 sheet, copies it into local
+ * memory with a transfer when it changed and draws with it at once. Seen only when its turn for the full hash came (a
+ * few words of 256 KB fall between the sparse hash's samples), whole houses lost their stickers for up to 7 frames. */
+void rsx_draw_engine_bytes_moved(u32 location, u32 offset, u32 bytes)
+{
+    if (!g.ready || !bytes) return;
+    for (u32 i = 0; i < g.n_textures; i++) {
+        eng_texture* e = &g.textures[i];
+        if (e->location != location || e->offset >= offset + bytes) continue;
+        if (e->offset < offset && offset - e->offset >= e->width * e->height * 4u) continue;
+        e->last_hash_frame = g.frames - 1u;
+        e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;
     }
 }
 
@@ -3109,6 +3135,30 @@ static int eng_feedback_per_pass(void)
  * its location and offset registers, which is all a clear has to hand without
  * creating the target; a change of the zeta's format alone does not start a
  * pass. */
+/* A small colour target in main memory is drawn for the CPU or the SPUs to
+ * read: LittleBigPlanet draws how fast everything moves into two of 128x72 and
+ * its smoke simulation takes them from memory. Left at zero, which means full
+ * speed to the left and up, they blew all smoke off the screen. With
+ * PS3RECOMP_ENG_STORE_SMALL=<pixels> targets of up to that many pixels are
+ * copied to memory when the title goes on to another target. */
+static void eng_store_small(const u32* targets, u32 n_targets)
+{
+    static int most = -1;
+    if (most < 0) { const char* e = getenv("PS3RECOMP_ENG_STORE_SMALL"); most = e ? atoi(e) : 0; }
+    if (most <= 0 || !g.be->store_later) return;
+    for (u32 i = 0; i < g.n_surfaces; i++) {
+        eng_surface* s = &g.surfaces[i];
+        if (s->location != RSX_LOCATION_MAIN || !s->handle || s->color_serial == s->stored_serial ||
+            s->fmt != RSX_BE_FMT_R8G8B8A8 || s->w * s->h > (u32)most || s->pitch < s->w * 4u) continue;
+        int bound = 0;
+        for (u32 k = 0; k < n_targets; k++) bound |= targets[k] == i;
+        if (bound) continue;
+        s->stored_serial = s->color_serial;
+        u8* at = (u8*)eng_guest_ptr(NULL, s->location, s->offset, s->pitch * (s->h - 1u) + s->w * 4u);
+        if (at) g.be->store_later(g.be->user, s->handle, s->w, s->h, at, s->pitch);
+    }
+}
+
 static void eng_pass_note(const u32* targets, u32 n_targets)
 {
     rsx_dsp_surface sf;
@@ -3117,6 +3167,7 @@ static void eng_pass_note(const u32* targets, u32 n_targets)
                g.pass_zloc == sf.zeta_location && g.pass_zoff == sf.zeta_offset;
     for (u32 k = 0; same && k < n_targets; k++) same = g.pass_targets[k] == targets[k];
     if (same) return;
+    eng_store_small(targets, n_targets);
     g.pass_serial++;
     g.pass_n = n_targets;
     memcpy(g.pass_targets, targets, n_targets * sizeof(u32));
@@ -3907,6 +3958,27 @@ static void eng_vc_stats_tick(void)
     g.vc_stats_frame = g.frames;
 }
 
+/* PS3RECOMP_ENG_SHEET_LOG=<hex offset>:<file>: every draw and clear into the colour target at that offset, or a draw that
+ * was dropped on its way there and at which line. Debugging only. */
+static FILE* s_sheet_f; static u32 s_sheet_off; static int s_sheet_st;
+static int eng_sheet_on(void)
+{
+    if (!s_sheet_st) { const char* e = getenv("PS3RECOMP_ENG_SHEET_LOG"); const char* c = e ? strchr(e, ':') : NULL;
+        s_sheet_st = c && (s_sheet_f = fopen(c + 1, "wb")) ? 1 : 2; if (e) s_sheet_off = (u32)strtoul(e, NULL, 16); }
+    if (s_sheet_st != 1) return 0;
+    rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
+    return sf.color_offset[0] == s_sheet_off;
+}
+static void eng_sheet_note(const char* what, int line, u32 n)
+{
+    rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
+    rsx_dsp_viewport vp; rsx_dsp_get_viewport(&g.rsx, &vp);
+    u32 sc[4]; eng_scissor_rect(&sf, 2048, 2048, sc);
+    fprintf(s_sheet_f, "%u %s line %d n %u clip %ux%u sc %u,%u,%u,%u vp %.0f,%.0f %.0f,%.0f tex %08X %08X\n", g.frames, what, line, n, sf.clip_w, sf.clip_h,
+            sc[0], sc[1], sc[2], sc[3], vp.translate[0], vp.translate[1], vp.scale[0], vp.scale[1], rsx_dsp_reg(&g.rsx, 0x1A00u), rsx_dsp_reg(&g.rsx, 0x1A20u));
+}
+#define SHEET_DROP(n) do { if (sheet) eng_sheet_note("DROP", __LINE__, n); } while (0)
+
 static void sink_end(void* user, const rsx_dispatch* r)
 {
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
@@ -3922,6 +3994,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (dc.n_immediate && (dc.n_arr || dc.n_idx || dc.inl_bytes ||
                           r->inline_dropped != dc.inline_dropped_at_begin)) return;
 
+    const int sheet = eng_sheet_on();
     const u32 prim = g.rsx.current_primitive;
     /* Everything that becomes triangles -- lists, strips, fans, quads, quad
      * strips and polygons -- is REBUILT into one triangle list through an
@@ -3935,14 +4008,14 @@ static void sink_end(void* user, const rsx_dispatch* r)
     int scratch = 0;
     const int rebuild = eng_topology_rebuild(prim, 0, &scratch) != 0;
     if (!rebuild) {
-        if (rsx_primitive_needs_expansion(prim)) return;
+        if (rsx_primitive_needs_expansion(prim)) { SHEET_DROP(0); return; }
         topology = rsx_primitive_topology(prim);
-        if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
+        if (topology == RSX_TOPOLOGY_UNSUPPORTED) { SHEET_DROP(0); return; }
     }
 
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
     const u32 n_targets = eng_current_target_set(targets);
-    if (!n_targets) return;
+    if (!n_targets) { SHEET_DROP(0); return; }
     const u32 target = targets[0];
     rsx_dsp_surface sf;
     rsx_dsp_get_surface(&g.rsx, &sf);
@@ -3956,7 +4029,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     {
         u32 sc[4];
         eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
-        if (!sc[2] || !sc[3]) return;
+        if (!sc[2] || !sc[3]) { SHEET_DROP(0); return; }
     }
 
     rsx_vertex_layout_plan layout;
@@ -3983,11 +4056,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
         topology = (rsx_topology)vc_hit->topology;
     } else {
         dc_fetch(&layout, rebuild);
-        if (!dc.n_verts || !dc.fetch_ok) return;
+        if (!dc.n_verts || !dc.fetch_ok) { SHEET_DROP(0); return; }
 
         n_draw = dc.n_source_refs;
         if (rebuild) {
-            if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
+            if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) { SHEET_DROP(0); return; }
             n_draw = indexed
                 ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
                                                        dc.cuts, dc.n_cuts)
@@ -4016,7 +4089,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
             }
         }
     }
-    if (!n_draw) return;
+    if (!n_draw) { SHEET_DROP(0); return; }
 
     rsx_be_render_state rs;
     rsx_draw_engine_decode_render_state(&g.rsx, &rs);
@@ -4038,8 +4111,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
                                           eng_surface_format(sf.color_format),
                                           n_targets, prim, &pipeline_is_fixed, &tex_used,
                                           &fp_hash);
-    if (!pipeline) return;
-    if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
+    if (!pipeline) { SHEET_DROP(0); return; }
+    if (fp_hash && eng_debug_fp(fp_hash, pipeline)) { SHEET_DROP(0); return; }
 
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
@@ -4056,7 +4129,26 @@ static void sink_end(void* user, const rsx_dispatch* r)
     const u32 dbz_bit = s_dbz.unit ? 1u << (s_dbz.unit - 1u) : 0u;
     u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used & ~dbz_bit,
                                       textures, samplers);
-    if (tex_mask == ENG_INVALID) return;
+    if (tex_mask == ENG_INVALID) { SHEET_DROP(0); return; }
+    /* PS3RECOMP_ENG_DRAW_LOG=<file>: while <file> exists, every draw's targets, program and sources go to <file>.txt. */
+    { static const char* a; static int st = 0; static FILE* q; static u32 fr = ~0u;
+      if (!st) { a = getenv("PS3RECOMP_ENG_DRAW_LOG"); st = a && *a ? 1 : 2; }
+      if (st == 1 && fr != g.frames) { fr = g.frames; FILE* on = fopen(a, "rb"); if (on) fclose(on);
+          if (on && !q) { char t[600]; snprintf(t, sizeof t, "%s.txt", a); q = fopen(t, "w"); }
+          if (!on && q) { fclose(q); q = NULL; } }
+      if (st == 1 && q) { const eng_surface* s0 = &g.surfaces[targets[0]];
+          fprintf(q, "%u P%u n%u T%u %X %ux%u f%d", g.frames, pipeline, n_draw, n_targets, s0->offset, s0->w, s0->h, (int)s0->fmt);
+          for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) if ((tex_mask >> u) & 1u) { rsx_dsp_texture t; eng_get_texture(u, &t);
+              fprintf(q, " | %u:%X F%02X %ux%u w%X fi%X b%X", u, t.offset, t.format, t.width, t.height, t.wrap & 0xF0F0Fu, (t.filter >> 16) & 0x707u, t.border_color); }
+          for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) if ((tex_mask >> u) & 1u) { rsx_dsp_texture t; eng_get_texture(u, &t);
+              if ((t.format & 0x9Fu) != 0x95u) continue;
+              fprintf(q, " R%u:%X pitch%u ea%X", u, t.remap, t.pitch, (unsigned)(eng_guest_ptr(NULL, t.location, t.offset, 16) - vm_base));
+              if (t.width == 128u && t.height == 72u) {      /* the smoke's velocities, as the title wrote them */
+                  for (u32 i = 0; i < g.fp_constants.count; i++) { const float* c = (const float*)g.fp_constants.values + i * 4u; fprintf(q, " c%u(%g %g %g %g)", i, c[0], c[1], c[2], c[3]); }
+                  const u32 pi = t.pitch ? t.pitch : 512u; const u8* d = eng_guest_ptr(NULL, t.location, t.offset, pi * 72u);
+                  static FILE* v; if (!v) { char n[600]; snprintf(n, sizeof n, "%s.vel", a); v = fopen(n, "wb"); }
+                  if (v && d) { fwrite(&g.frames, 4, 1, v); for (u32 y = 0; y < 72u; y++) fwrite(d + y * pi, 512, 1, v); fflush(v); } } }
+          fputc('\n', q); } }
     if (dbz_bit && (tex_used & dbz_bit)) {
         textures[s_dbz.unit - 1u] = s_dbz.copy;
         memset(&samplers[s_dbz.unit - 1u], 0, sizeof samplers[0]);
@@ -4066,7 +4158,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
                                                     vsamplers);
 
     if (indexed && !vc_hit) {
-        if (!dc_reserve_indices(n_draw)) return;
+        if (!dc_reserve_indices(n_draw)) { SHEET_DROP(0); return; }
         rsx_draw_engine_write_topology_indices(
             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
             dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL,
@@ -4109,7 +4201,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     const u32 fp_bytes = (fp_base_rows + (point_key ? 1u : 0u)) * 16u;
     if (g.fp_cb_cap < fp_bytes) {
         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
-        if (!n) return;
+        if (!n) { SHEET_DROP(0); return; }
         g.fp_cb = n;
         g.fp_cb_cap = fp_bytes;
     }
@@ -4246,6 +4338,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
+    if (sheet) eng_sheet_note("draw", __LINE__, n_draw);
     if (!pipeline_is_fixed) g.guest_draws++;
 
     if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
@@ -4259,6 +4352,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 {
     (void)user; (void)r;
     if (!g.ready) return;
+    if (eng_sheet_on()) eng_sheet_note("CLEAR", __LINE__, mask);
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
     const u32 n_targets = eng_current_target_set(targets);
     if (!n_targets) return;

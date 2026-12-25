@@ -531,6 +531,7 @@ static double vk_now_seconds(void);
  * all earlier work has completed. */
 static u32 s_eb_pending;
 static void vk_eng_flush(void);
+static void vk_stores_finish(void);
 static int vk_eb_active(void);       /* batching decided on and on */
 static u32 vk_eb_max(void);
 static void vk_eb_recorded(void);   /* one more command in the open batch */
@@ -2587,6 +2588,33 @@ static void vk_dump_ppm(const unsigned char* rgba)
 {
     static u32 div = 0;
     if (!div) { const char* e = getenv("PS3RECOMP_VK_DUMP_DIV"); div = e && atoi(e) > 0 ? (u32)atoi(e) : 1u; }
+    /* PS3RECOMP_VK_DUMP_ALL=<file>: while <file> exists, every frame dumped is appended to <file>.raw in full (RGB), 600 at most. */
+    { static const char* a; static int st = 0; static FILE* q; static u32 n;
+      if (!st) { a = getenv("PS3RECOMP_VK_DUMP_ALL"); st = a && *a ? 1 : 2; }
+      if (st == 1) {
+          FILE* on = fopen(a, "rb"); if (on) fclose(on);
+          if (on && !q) { char t[600]; snprintf(t, sizeof t, "%s.raw", a); q = fopen(t, "wb"); n = 0; }
+          if (!on && q) { fclose(q); q = NULL; }
+          if (q && n < 600u) { n++; static unsigned char* row; if (!row) row = (unsigned char*)malloc((size_t)s_vk.out_w * 3u + 1u);
+              for (u32 y = 0; row && y < s_vk.out_h; y++) { const unsigned char* t = rgba + (size_t)y * s_vk.out_w * 4u;
+                  for (u32 x = 0; x < s_vk.out_w; x++) { row[x*3u] = t[x*4u]; row[x*3u+1u] = t[x*4u+1u]; row[x*3u+2u] = t[x*4u+2u]; }
+                  fwrite(row, 3, s_vk.out_w, q); } }
+      } }
+    /* PS3RECOMP_VK_DUMP_SEQ=<file>: every frame dumped is also appended there, averaged down to 160x90 RGB, with its
+     * number in front (u32): one-frame flashes can be searched for afterwards. */
+    { static FILE* q; static int st = 0;
+      if (!st) { const char* e = getenv("PS3RECOMP_VK_DUMP_SEQ"); st = e && *e && (q = fopen(e, "wb")) ? 1 : 2; }
+      if (st == 1 && s_vk.out_w >= 160 && s_vk.out_h >= 90) {
+          static unsigned char o[4 + 160 * 90 * 3]; const u32 bw = s_vk.out_w / 160u, bh = s_vk.out_h / 90u, sx = bw > 4u ? bw / 4u : 1u, sy = bh > 4u ? bh / 4u : 1u;
+          const u32 no = (u32)s_vk.presented; memcpy(o, &no, 4);
+          for (u32 y = 0; y < 90; y++) for (u32 x = 0; x < 160; x++) {
+              u32 r = 0, g_ = 0, b_ = 0, n = 0;
+              for (u32 j = 0; j < bh; j += sy) { const unsigned char* t = rgba + ((size_t)(y * bh + j) * s_vk.out_w + x * bw) * 4u;
+                  for (u32 i = 0; i < bw; i += sx, n++) { r += t[i*4u]; g_ += t[i*4u+1u]; b_ += t[i*4u+2u]; } }
+              unsigned char* d = o + 4 + (y * 160u + x) * 3u; d[0] = (unsigned char)(r / n); d[1] = (unsigned char)(g_ / n); d[2] = (unsigned char)(b_ / n);
+          }
+          fwrite(o, 1, sizeof o, q); fflush(q); { static u32 k; if (k++ % 16u) return; }   /* the full picture only now and then */
+      } }
     char tmp[600]; snprintf(tmp, sizeof tmp, "%s.part", s_vk.dump_path);
     const u32 w = s_vk.out_w / div, h = s_vk.out_h / div;
     unsigned char* row = (unsigned char*)malloc((size_t)w * 3u + 1u);
@@ -3745,6 +3773,54 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
                 memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
         }
     }
+}
+
+/* Copies of small targets on their way to guest memory: recorded into the open
+ * batch, written out by vk_eng_flush once its fence has completed. */
+#define VK_STORES 8u
+#define VK_STORES_BYTES (1u << 20)
+static struct { u8* guest; u32 w, h, pitch, at; } s_stores[VK_STORES];
+static u32 s_n_stores, s_stores_at;
+static vk_buffer s_stores_buf;
+
+static int vk_eng_store_later(void* user, u32 surface, u32 w, u32 h, u8* guest, u32 pitch)
+{
+    (void)user;
+    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+    const u32 bytes = w * h * 4u;
+    if (!o || o->bpp != 4u || w > o->gw || h > o->gh || bytes > VK_STORES_BYTES || !vk_eb_active()) return 0;
+    if (!s_stores_buf.buf && vk_create_host_buffer(&s_stores_buf, VK_STORES_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return 0;
+    if (s_n_stores == VK_STORES || s_stores_at + bytes > VK_STORES_BYTES) vk_eng_flush();
+    const VkImage src = o->s4 == 4 ? o->im.img : vk_eng_plain(o);
+    if (!src || (!s_eb_pending && vk_begin())) return 0;
+    if (src != o->im.img) vk_eng_plain_copy(vk_rec(), o, 1, 0, 0, w, h);
+    else vk_cmd_after_everything(vk_rec());
+    VkBufferImageCopy region = { .bufferOffset = s_stores_at,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
+    pvkCmdCopyImageToBuffer(vk_rec(), src, VK_IMAGE_LAYOUT_GENERAL, s_stores_buf.buf, 1, &region);
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    pvkCmdPipelineBarrier(vk_rec(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    s_stores[s_n_stores].guest = guest; s_stores[s_n_stores].w = w; s_stores[s_n_stores].h = h;
+    s_stores[s_n_stores].pitch = pitch; s_stores[s_n_stores++].at = s_stores_at;
+    s_stores_at += bytes;
+    vk_eb_recorded();
+    return 1;
+}
+static void vk_stores_finish(void)
+{
+    if (!s_n_stores) return;
+    vk_invalidate(&s_stores_buf);
+    for (u32 i = 0; i < s_n_stores; i++)
+        for (u32 y = 0; y < s_stores[i].h; y++) {
+            const u8* from = (const u8*)s_stores_buf.ptr + s_stores[i].at + (size_t)y * s_stores[i].w * 4u;
+            u8* to = s_stores[i].guest + (size_t)y * s_stores[i].pitch;
+            for (u32 x = 0; x < s_stores[i].w; x++) {   /* R,G,B,A to A,R,G,B */
+                u32 p; memcpy(&p, from + x * 4u, 4);
+                p = (p << 8) | (p >> 24); memcpy(to + x * 4u, &p, 4);
+            }
+        }
+    s_n_stores = s_stores_at = 0;
 }
 
 /* ---- E3: textures ---------------------------------------------------------
@@ -5139,6 +5215,7 @@ static int vk_eb_on(void)
 static void vk_eb_release(void)
 {
     if (s_eb_pending) vk_eng_flush();
+    vk_destroy_buffer(&s_stores_buf);
     vk_destroy_buffer(&s_eb.vb);
     vk_destroy_buffer(&s_eb.ib);
     vk_destroy_buffer(&s_eb.ub);
@@ -5187,6 +5264,7 @@ static void vk_eng_flush(void)
     if (!s_eb_pending) return;
     s_eb_pending = 0;               /* first: the submit below must not re-enter */
     vk_submit_and_wait();
+    vk_stores_finish();
     vk_grave_empty();
     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
@@ -5517,6 +5595,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .clear_depth_stencil_rect = vk_eng_clear_depth_stencil_rect,
     .color_target_write   = vk_eng_color_target_write,
     .target_pixel         = vk_eng_target_pixel,
+    .store_later          = vk_eng_store_later,
     /* Every draw and every upload submits and waits, so an upload runs after
      * each earlier draw that sampled the old bytes has completed. */
     .texture_upload_ordered = 1,

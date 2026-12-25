@@ -260,6 +260,8 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get);
 /* Hand the display buffers the title has registered so far to the draw
  * engine, for an engine that comes up after cellGcmSetDisplayBuffer ran. */
 void cellGcm_replay_display_buffers_to_engine(void);
+/* After a title wrote a scaled-image transfer from main memory: keep its source bytes as they are now (see the .c). */
+int cellGcm_keep_transfer_source(u32 context_ea);
 
 s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
                             u32 width, u32 height);
