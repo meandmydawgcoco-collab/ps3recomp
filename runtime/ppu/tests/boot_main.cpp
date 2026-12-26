@@ -23,6 +23,10 @@
  */
 #include <stdarg.h>
 #include "ppu_recomp.h"
+#ifdef LBP_PS5   /* the lifted code is a file of its own there: ps5/split_app.c */
+extern "C" uint64_t lbp_game_table_count;
+#define function_table_count lbp_game_table_count
+#endif
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_ms_kv -- boot milestone log */
 /* PPU_THREAD_LOCAL only -- NOT ppu_context.h, which would redefine the struct
  * a generated ppu_recomp.h already declares. Ports generated before the

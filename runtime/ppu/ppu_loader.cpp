@@ -35,6 +35,11 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
 #include "ppu_recomp.h"
+#ifdef LBP_PS5   /* the lifted code is a file of its own there, loaded at start: ps5/split_app.c */
+extern "C" const func_entry* lbp_game_table; extern "C" uint64_t lbp_game_table_count;
+#define function_table lbp_game_table
+#define function_table_count lbp_game_table_count
+#endif
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/ps3_trace.h"    /* PS3RECOMP_TRACE timeline */
