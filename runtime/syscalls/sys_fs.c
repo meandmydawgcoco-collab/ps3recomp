@@ -158,6 +158,7 @@ extern __attribute__((weak)) const char* cellGame_get_hdd_title_id(void);
 void ps3_vfs_ps3game_fallback(char* path, size_t cap)
 {
     struct stat st;
+    if (path && *path && g_ps3_host_options.path_link) g_ps3_host_options.path_link(path, cap);
     if (!path || !*path || stat(path, &st) == 0)
         return;
     /* An HDD game (a PSN title, CATEGORY "HG") boots from /dev_hdd0/game/<id>/,
@@ -197,6 +198,7 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
         memcpy(alt, path, head);
         snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
         fs_normalize_sep(alt);
+        if (g_ps3_host_options.path_link) g_ps3_host_options.path_link(alt, sizeof alt);
         if (stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
         return;
     }
@@ -239,6 +241,7 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
         if (hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0) {
             snprintf(host_path, (size_t)host_path_size, "%s/%s", hdd0_root, ps3_path + 10);
             fs_normalize_sep(host_path);
+            if (g_ps3_host_options.path_link) g_ps3_host_options.path_link(host_path, (size_t)host_path_size);
             return;
         }
     }

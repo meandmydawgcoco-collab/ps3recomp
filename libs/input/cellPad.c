@@ -68,6 +68,10 @@ unsigned ps3_test_xbuttons(void)
     return b;
 }
 
+/* Test input a port gives from inside (LittleBigPlanet's test player); off unless it sets ps3_test_pad_on. PS3 buttons. */
+volatile int ps3_test_pad_on; volatile unsigned ps3_test_pad_buttons;
+volatile unsigned char ps3_test_pad_lx = 128, ps3_test_pad_ly = 128;
+
 /* PAD_FILE's optional left-stick hold (set where the file is read, used with the sticks) */
 static int s_pf_stick, s_pf_held;
 static unsigned char s_pf_lx = 128, s_pf_ly = 128;
@@ -1321,6 +1325,10 @@ skip_inject: ;
                  sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
                  s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
                  s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
+      if (ps3_test_pad_on && port_no == 0) {   /* a test player in the port itself */
+          hs->analog_lx = ps3_test_pad_lx; hs->analog_ly = ps3_test_pad_ly; hs->connected = 1;
+          data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ps3_test_pad_buttons & 0xFF);
+          data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ps3_test_pad_buttons >> 8) & 0xFF); }
       if (s_pf_stick && s_pf_held > 0 && port_no == 0) { hs->analog_lx = s_pf_lx; hs->analog_ly = s_pf_ly; hs->connected = 1; }
       if (s_st && pad_clock(s_t0) >= s_from && pad_clock(s_t0) < s_until) { hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
                   hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];

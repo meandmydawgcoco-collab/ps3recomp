@@ -171,6 +171,7 @@ static void host_path(char* out, size_t cap, const char* guest)
     if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
         snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+        if (g_ps3_host_options.path_link) g_ps3_host_options.path_link(out, cap);
         return;
     }
 

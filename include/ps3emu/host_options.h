@@ -45,6 +45,9 @@ typedef struct {
     int  (*file_hidden)(const char* host_path);
     /* may write another file's path over the one a title is about to read */
     void (*file_instead)(char* host_path, size_t cap);
+    /* may turn the real path a guest path came to into another one, for every kind of access: links to
+     * folders on a system that has none */
+    void (*path_link)(char* host_path, size_t cap);
     /* n bytes from pos of a file opened through sys_fs, on their way to the title */
     void (*file_read)(const char* host_path, uint64_t pos, void* bytes, size_t n);
 } ps3_host_options;

@@ -78,7 +78,8 @@ static const char s_shifted_numbers[] = {
 
 s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle)
 {
-    printf("[cellKey2char] Open(arrangement=%u)\n", arrangement);
+    static unsigned s_opens;   /* LittleBigPlanet opens it once a frame */
+    if (s_opens < 8) { s_opens++; printf("[cellKey2char] Open(arrangement=%u)\n", arrangement); }
 
     if (!handle)
         return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
