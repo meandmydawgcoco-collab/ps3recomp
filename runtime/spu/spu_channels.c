@@ -2326,6 +2326,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
 {
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
     if (g_spu_dmalog) spu_dmalog(ctx, ea, lsa, size, 0);
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+    { extern void spu_rec_get(const spu_context*, uint32_t, uint32_t, uint32_t); spu_rec_get(ctx, ea, lsa, size); }
+#endif
     spu_ovl_dump(ctx, ea, lsa, ls, size);
     for (unsigned slot = 0; slot < 4; ++slot) {
         if (!ctx->resident_code[slot].image_id) continue;

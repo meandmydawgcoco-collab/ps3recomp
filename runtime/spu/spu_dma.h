@@ -272,6 +272,9 @@ static inline __attribute__((always_inline)) int mfc_transfer_fast(spu_context* 
     if (ea < 0x40005000u && ea + size > 0x40003000u) return 0;   /* the full path reports these */
     const uint32_t a0 = ea & ~127u, a1 = end & ~127u;
     for (uint32_t a = a0; a <= a1; a += 128u) if (spu_coh_line_reserved(a)) return 0;
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+    { extern void spu_rec_put(const spu_context*, uint32_t, uint32_t, uint32_t); spu_rec_put(spu, ea, lsa, size); }
+#endif
     spu_dma_copy(vm_base + ea, &spu->ls[lsa], size);
     for (uint32_t a = a0; a <= a1; a += 128u)
         if (__builtin_expect(spu_coh_line_reserved(a), 0)) {   /* reserved during the copy: as the full path */
@@ -791,6 +794,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
               }
           } }
     } else if (mfc_is_put(cmd)) {
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+        { extern void spu_rec_put(const spu_context*, uint32_t, uint32_t, uint32_t); spu_rec_put(spu, (uint32_t)ea, lsa, size); }
+#endif
         /* PUT: local store -> main memory.
          *
          * A plain PUT is a store by another processor as far as every SPU

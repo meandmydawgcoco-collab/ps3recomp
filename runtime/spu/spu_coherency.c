@@ -395,6 +395,108 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
     spu_lockline_unlock();
 }
 
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+extern uint8_t* vm_base;
+/* A flight recorder for the report below: each SPU's last GETs and PUTs. Nothing is locked: a record may be torn while it
+ * is overwritten, which a report can live with. */
+typedef struct { uint64_t t; uint32_t ea, lsa, size, pc; } spu_rec;
+#define REC_GETS 64u
+#define REC_PUTS 1024u
+static struct { const void* ctx; uint32_t n, np; spu_rec r[REC_GETS], w[REC_PUTS]; } s_rec[32];
+static __thread int t_rec;
+static int rec_slot(const spu_context* c)
+{
+    int k = t_rec - 1;
+    if (__builtin_expect(k >= 0 && s_rec[k].ctx == c, 1)) return k;
+    for (k = 0; k < 32 && s_rec[k].ctx != c; k++) {
+        const void* none = NULL;
+        if (!s_rec[k].ctx && __atomic_compare_exchange_n(&s_rec[k].ctx, &none, (const void*)c, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+    }
+    if (k == 32) return -1;
+    t_rec = k + 1;
+    return k;
+}
+void spu_rec_get(const spu_context* c, uint32_t ea, uint32_t lsa, uint32_t size)
+{
+    const int k = rec_slot(c);
+    if (k >= 0) s_rec[k].r[s_rec[k].n++ % REC_GETS] = (spu_rec){ __rdtsc(), ea, lsa, size, c->pc };
+}
+void spu_rec_put(const spu_context* c, uint32_t ea, uint32_t lsa, uint32_t size)
+{
+    const int k = rec_slot(c);
+    if (k >= 0) s_rec[k].w[s_rec[k].np++ % REC_PUTS] = (spu_rec){ __rdtsc(), ea, lsa, size, c->pc };
+}
+/* what a job fetched last, whether main memory still says the same, and who wrote there around then */
+static void rec_report(const spu_context* c, void (*out)(const char*))
+{
+    char t[400];
+    for (int k = 0; k < 32; k++) {
+        if (s_rec[k].ctx != c) continue;
+        const uint32_t n = s_rec[k].n, from = n > REC_GETS ? n - REC_GETS : 0;
+        for (uint32_t i = from; i < n; i++) {
+            const spu_rec g = s_rec[k].r[i % REC_GETS];
+            uint32_t diff = 0, first = 0;
+            if (g.lsa + g.size <= SPU_LS_SIZE)
+                for (uint32_t b = 0; b < g.size; b++) if (c->ls[g.lsa + b] != vm_base[g.ea + b]) { if (!diff) first = b; diff++; }
+            snprintf(t, sizeof t, "    get %u: ea %08X -> %05X size %X pc %05X t %llu, %u bytes differ now, first at +%X", i, g.ea, g.lsa, g.size,
+                     g.pc, (unsigned long long)g.t, diff, first);
+            out(t);
+            unsigned shown = 0;
+            for (int q = 0; q < 32; q++) {
+                const uint32_t pn = s_rec[q].np, pf = pn > REC_PUTS ? pn - REC_PUTS : 0;
+                for (uint32_t j = pn; j-- > pf && shown < 4;) {
+                    const spu_rec w = s_rec[q].w[j % REC_PUTS];
+                    if (w.ea < g.ea + g.size && g.ea < w.ea + w.size) {
+                        snprintf(t, sizeof t, "      put by %p: ea %08X size %X pc %05X, %lld ticks %s this get", s_rec[q].ctx, w.ea, w.size, w.pc,
+                                 (long long)(w.t > g.t ? w.t - g.t : g.t - w.t), w.t > g.t ? "after" : "before");
+                        out(t); shown++;
+                    }
+                }
+            }
+        }
+    }
+    /* the local store itself, where the physics job reads its shapes: 256 bytes at what r35, r36, r43 and r44 name */
+    static const uint8_t regs[] = { 35, 36, 43, 44, 25 };
+    for (unsigned q = 0; q < sizeof regs; q++) {
+        const uint32_t at = (uint32_t)(c->gpr[regs[q]]._u32[0] & 0x3FFF0u);
+        for (uint32_t o = 0; o < 256u && at + o + 32u <= SPU_LS_SIZE; o += 32u) {
+            int k = snprintf(t, sizeof t, "    r%u ls %05X:", regs[q], at + o);
+            for (unsigned b = 0; b < 32; b++) k += snprintf(t + k, sizeof t - (size_t)k, "%s%02X", b & 3 ? "" : " ", c->ls[at + o + b]);
+            out(t);
+        }
+    }
+}
+#endif
+
+#if !defined(LBP_PS5)
+static void bad_count_out(const char* t) { fprintf(stderr, "%s\n", t); }
+#endif
+/* LittleBigPlanet's physics jobs look for a shape's farthest corner; the number of corners stands before them. A local
+ * store can't hold more than 16384: a larger number is something else, and the search would go on for minutes ("frozen").
+ * The same for a chain of shapes that leads back into itself (pc is that of the step to the next one, count how many).
+ * The lifted code asks (LittleBigRecomp, tools/spu_locals.py) and stops the search. */
+void spu_bad_count(spu_context* c, uint32_t pc, uint32_t count, uint32_t shape, uint32_t corners, uint32_t pair, uint32_t shapes)
+{
+    static volatile uint32_t told;
+#if defined(LBP_PS5)
+    extern void lbp_ps5_log(const char*);
+    void (*const out)(const char*) = lbp_ps5_log;
+#else
+    void (*const out)(const char*) = bad_count_out;
+#endif
+    char t[300];
+    const uint32_t n = __atomic_add_fetch(&told, 1, __ATOMIC_RELAXED);
+    if (n > 3 && (n & (n - 1))) return;
+    snprintf(t, sizeof t, "BAD COUNT %u: %08X corners at %05X (shape %05X, pair %05X, shapes %05X), pc %05X, job image %d overlay %d lr %05X", n, count, corners,
+             shape, pair, shapes, pc, c->image_id, c->resident_ovl, (unsigned)c->gpr[0]._u32[0]);
+    out(t);
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+    if (n > 3) return;
+    c->gpr[35]._u32[0] = shape; c->gpr[36]._u32[0] = corners; c->gpr[43]._u32[0] = pair; c->gpr[44]._u32[0] = shapes;
+    rec_report(c, out);
+#endif
+}
+
 /* For a report of a game that stopped: every SPU context, where it is, the line it holds and whether that line still is
  * what the context read (and its first bytes). */
 void spu_coh_report(void (*out)(const char*))
@@ -439,6 +541,9 @@ void spu_coh_report(void (*out)(const char*))
             for (unsigned b = 0; b < 8; b++) k += snprintf(t + k, sizeof t - (size_t)k, " %08X", (unsigned)c->gpr[r + b]._u32[0]);
             out(t);
         }
+#if defined(LBP_PS5) || defined(SPU_RECORDER)
+        rec_report(c, out);
+#endif
         for (unsigned r = 0; r < 256; r += 32) {   /* the stack, for the callers */
             const uint32_t sp = ((c->gpr[1]._u32[0] & 0x3FFF0u) + r) & 0x3FFE0u;
             int k = snprintf(t, sizeof t, "    stack %05X:", sp);
