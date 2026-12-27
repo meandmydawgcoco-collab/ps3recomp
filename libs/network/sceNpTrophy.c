@@ -46,13 +46,15 @@ static char s_storage_path[512] = "gamedata/trophies";
 static int  s_storage_path_set = 0;
 
 /* $PS3_GAMEDATA_ROOT (see cellSaveData.c) moves the default next to the saves;
- * an explicit sceNpTrophySetStoragePath still wins. */
+ * an explicit sceNpTrophySetStoragePath still wins. $PS3_TROPHY_ROOT moves only the
+ * trophies, for a host where the working directory cannot be written (PS5). */
 static void trophy_adopt_gamedata_root(void)
 {
     static int s_done = 0;
     if (s_done || s_storage_path_set) return;
     s_done = 1;
-    const char* env = getenv("PS3_GAMEDATA_ROOT");
+    const char* env = getenv("PS3_TROPHY_ROOT");
+    if (!env || !*env) env = getenv("PS3_GAMEDATA_ROOT");
     if (env && *env)
         snprintf(s_storage_path, sizeof(s_storage_path), "%s/trophies", env);
 }
