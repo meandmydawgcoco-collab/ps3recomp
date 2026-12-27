@@ -5,6 +5,10 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE4_1__) && defined(__SSSE3__)
+#include <smmintrin.h>
+#define RSX_FETCH_SIMD 1
+#endif
 
 static float rsx_compact_be_f32(const u8* p)
 {
@@ -346,6 +350,98 @@ int rsx_vertex_fetch_one(
         for (u32 c = 0; c < n; c++) { decode; }                                 \
     }
 
+#ifdef RSX_FETCH_SIMD
+/* Four halves (zero-extended), widened the way rsx_compact_be_f16 does it:
+ * denormals become zeros of their sign, infinities and NaNs keep their bits. */
+static inline __m128i rsx_fetch_half4(__m128i h)
+{
+    const __m128i bias = _mm_set1_epi32(112 << 23);
+    const __m128i sign = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+    const __m128i em = _mm_and_si128(h, _mm_set1_epi32(0x7FFF));
+    const __m128i some = _mm_cmpgt_epi32(em, _mm_set1_epi32(0x03FF));
+    const __m128i special = _mm_cmpgt_epi32(em, _mm_set1_epi32(0x7BFF));
+    __m128i out = _mm_add_epi32(_mm_slli_epi32(em, 13), bias);
+    out = _mm_add_epi32(out, _mm_and_si128(special, bias));
+    return _mm_or_si128(_mm_and_si128(out, some), sign);
+}
+
+/* rsx_vertex_decode_element for every type, on the 16 bytes at an element. */
+static inline __m128 rsx_fetch_decode4(u32 type, __m128i x)
+{
+    switch (type) {
+    case RSX_VTX_TYPE_FLOAT:
+        return _mm_castsi128_ps(_mm_shuffle_epi8(x,
+            _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
+    case RSX_VTX_TYPE_HALF:
+        return _mm_castsi128_ps(rsx_fetch_half4(_mm_shuffle_epi8(x,
+            _mm_setr_epi8(1, 0, -1, -1, 3, 2, -1, -1, 5, 4, -1, -1, 7, 6, -1, -1))));
+    case RSX_VTX_TYPE_UNORM8:
+        return _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(x)), _mm_set1_ps(255.0f));
+    case RSX_VTX_TYPE_UINT8:
+        return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(x));
+    case RSX_VTX_TYPE_SNORM16:
+    case RSX_VTX_TYPE_SINT16: {
+        const __m128 v = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_shuffle_epi8(x,
+            _mm_setr_epi8(-1, -1, 1, 0, -1, -1, 3, 2, -1, -1, 5, 4, -1, -1, 7, 6)), 16));
+        return type == RSX_VTX_TYPE_SINT16 ? v : _mm_div_ps(v, _mm_set1_ps(32767.0f));
+    }
+    default: {      /* RSX_VTX_TYPE_CMP32: 11, 11 and 10 bits of one word, then 1 */
+        const __m128i w = _mm_shuffle_epi8(x,
+            _mm_setr_epi8(3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, -1, -1, -1, -1));
+        /* Each field to the top of its lane, then down with its sign. */
+        const __m128i up = _mm_mullo_epi32(w, _mm_setr_epi32(1 << 21, 1 << 10, 1, 0));
+        const __m128i xy = _mm_srai_epi32(up, 21), z = _mm_srai_epi32(up, 22);
+        const __m128i i = _mm_insert_epi32(_mm_blend_epi16(xy, z, 0x30), 1, 3);
+        return _mm_div_ps(_mm_cvtepi32_ps(i), _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f));
+    }
+    }
+}
+
+/* One attribute of all vertices; inlined once per type so that the decode's
+ * switch is gone from the loop. `n` components come from the element, the
+ * rest from 0,0,0,1. Never reads past the resolved range. */
+static inline __attribute__((always_inline)) int rsx_vertex_fetch_simd(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u8* out, u32 slot, const u32 type, u32 n, int plain)
+{
+    static const u32 bytes_of[8] = { 0, 2, 4, 2, 1, 2, 0, 1 };
+    const u32 stride = plan->layout.stride;
+    const u32 attr = plan->layout.attrs[slot];
+    const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+    const u8* base = fetch->stable_base;
+    const u32 first = fetch->stable_first, span = fetch->stable_last - first;
+    const u32 fstride = fetch->stride, frequency = fetch->desc.frequency;
+    const u32 modulo = (plan->divider_mask >> attr) & 1u;
+    const u32 need = type == RSX_VTX_TYPE_CMP32 ? 4u : n * bytes_of[type];
+    /* 16 bytes may be read from offsets up to here. */
+    const u64 whole = (u64)span * fstride + need;
+    const __m128 fill = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+    const __m128 keep = _mm_castsi128_ps(_mm_cmpgt_epi32(
+        _mm_set1_epi32(type == RSX_VTX_TYPE_CMP32 ? 4 : (int)n), _mm_setr_epi32(0, 1, 2, 3)));
+    u8* to = out + slot * 16u;
+    for (u32 i = 0; i < count; i++, to += stride) {
+        const u32 element = plain
+            ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)
+            : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index, frequency, modulo);
+        if (element - first > span) {
+            if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], (float*)to)) return 0;
+            continue;
+        }
+        const u64 at = (u64)(element - first) * fstride;
+        __m128i x;
+        if (at + 16u <= whole) {
+            x = _mm_loadu_si128((const __m128i*)(base + at));
+        } else {
+            u8 last[16] = { 0 };
+            memcpy(last, base + at, need);
+            x = _mm_loadu_si128((const __m128i*)last);
+        }
+        _mm_storeu_ps((float*)to, _mm_blendv_ps(fill, rsx_fetch_decode4(type, x), keep));
+    }
+    return 1;
+}
+#endif
+
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
     u8* out)
@@ -372,6 +468,24 @@ int rsx_vertex_fetch_many(
         const u32 modulo = (plan->divider_mask >> attr) & 1u;
         const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
         const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
+#ifdef RSX_FETCH_SIMD
+        int ok = 0;
+        switch (type) {
+#define RSX_FETCH_TYPE(t) \
+        case t: ok = plain ? rsx_vertex_fetch_simd(plan, refs, count, out, slot, t, n, 1) \
+                           : rsx_vertex_fetch_simd(plan, refs, count, out, slot, t, n, 0); break;
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_FLOAT)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_HALF)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_UNORM8)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_UINT8)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_SNORM16)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_SINT16)
+        RSX_FETCH_TYPE(RSX_VTX_TYPE_CMP32)
+#undef RSX_FETCH_TYPE
+        }
+        if (!ok) return 0;
+        continue;
+#endif
         switch (type) {
         case RSX_VTX_TYPE_FLOAT:
             RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
@@ -434,6 +548,55 @@ int rsx_vertex_remap_build(
 
     if (count > UINT_MAX / 2u)
         return 0;
+
+    /* The ids of a mesh lie close together: a table indexed by the id does
+     * what the hash below does, without hashing or probing. An entry is from
+     * this build when it is not below `tag`, so nothing needs clearing. */
+    u32 low = UINT_MAX, high = 0, bases = 0;
+    const u32 base_index = refs[0].base_index;
+    for (u32 i = 0; i < count; i++) {
+        const u32 id = refs[i].vertex_id;
+        low = id < low ? id : low;
+        high = id > high ? id : high;
+        bases |= refs[i].base_index ^ base_index;
+    }
+    if (!bases && high - low < 0x100000u && (high - low) / 8u <= count) {
+        const u32 range = high - low + 1u;
+        if (range > remap->direct_capacity) {
+            const u32 capacity = range < 0x8000u ? 0x10000u : range * 2u;
+            u32* direct = (u32*)calloc(capacity, sizeof(u32));
+            if (direct) {
+                free(remap->direct);
+                remap->direct = direct;
+                remap->direct_capacity = capacity;
+                remap->direct_next = 1u;
+            }
+        }
+        if (range <= remap->direct_capacity) {
+            if (remap->direct_next > UINT_MAX - count) {
+                memset(remap->direct, 0, (size_t)remap->direct_capacity * sizeof(u32));
+                remap->direct_next = 1u;
+            }
+            u32* const table = remap->direct;
+            u32* const to_unique = remap->occurrence_to_unique;
+            const u32 tag = remap->direct_next;
+            u32 unique = 0;
+            for (u32 i = 0; i < count; i++) {
+                const rsx_vertex_ref ref = refs[i];
+                const u32 entry = table[ref.vertex_id - low];
+                const u32 fresh = entry < tag;
+                const u32 value = fresh ? tag + unique : entry;
+                table[ref.vertex_id - low] = value;
+                to_unique[i] = value - tag;
+                refs[unique] = ref;     /* unique <= i: read already */
+                unique += fresh;
+            }
+            remap->direct_next = tag + unique;
+            *unique_count = unique;
+            return 1;
+        }
+    }
+
     u32 slot_capacity = 16u;
     const u32 required_slots = count * 2u;
     while (slot_capacity < required_slots) {
@@ -461,7 +624,7 @@ int rsx_vertex_remap_build(
     }
 
     u32 unique = 0;
-    const u32 mask = remap->slot_capacity - 1u;
+    const u32 mask = slot_capacity - 1u;    /* what this build needs, not the most ever needed */
     for (u32 occurrence = 0; occurrence < count; occurrence++) {
         const rsx_vertex_ref ref = refs[occurrence];
         const u64 key = ((u64)ref.base_index << 32) | ref.vertex_id;
@@ -501,6 +664,7 @@ void rsx_vertex_remap_destroy(rsx_vertex_remap* remap)
         return;
     free(remap->occurrence_to_unique);
     free(remap->slots);
+    free(remap->direct);
     memset(remap, 0, sizeof(*remap));
 }
 

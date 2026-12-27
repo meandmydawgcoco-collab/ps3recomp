@@ -44,6 +44,9 @@ typedef struct rsx_vertex_remap {
     rsx_vertex_remap_slot* slots;
     u32 slot_capacity;
     u32 generation;
+    u32* direct;            /* by vertex id, for ids that lie close together */
+    u32 direct_capacity;
+    u32 direct_next;        /* entries from here on belong to this build */
 } rsx_vertex_remap;
 
 typedef struct rsx_vertex_fetch_attr {
