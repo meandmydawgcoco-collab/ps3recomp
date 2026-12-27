@@ -529,3 +529,16 @@ void spu_coh_notify_write(uint32_t ea)
 #ifdef __cplusplus
 }
 #endif
+
+/* LittleBigPlanet's physics jobs look for a shape's farthest corner; the number of corners stands before them. A local
+ * store can't hold more than 16384: a larger number is something else, and the search would go on for minutes ("frozen").
+ * The same for a chain of shapes that leads back into itself (pc is that of the step to the next one, count how many).
+ * The lifted code asks (LittleBigRecomp, tools/spu_locals.py) and stops the search. */
+void spu_bad_count(spu_context* c, uint32_t pc, uint32_t count, uint32_t shape, uint32_t corners, uint32_t pair, uint32_t shapes)
+{
+    static volatile uint32_t told;
+    const uint32_t n = __atomic_add_fetch(&told, 1, __ATOMIC_RELAXED);
+    if (n > 3 && (n & (n - 1))) return;
+    fprintf(stderr, "BAD COUNT %u: %08X corners at %05X (shape %05X, pair %05X, shapes %05X), pc %05X, job image %d overlay %d lr %05X\n", n, count, corners,
+            shape, pair, shapes, pc, c->image_id, c->resident_ovl, (unsigned)c->gpr[0]._u32[0]);
+}
