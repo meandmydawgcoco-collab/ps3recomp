@@ -1948,8 +1948,15 @@ static int gcm_spu_put_kick_on(void)
     return s_spu_put_kick;
 }
 
+/* The label the walker is stopped at (GCM_SEMA_ACQUIRE), or 0: an SPU transfer
+ * over it wakes the walker. It is an SPU job that ends these waits, and unwoken
+ * the walker sleeps out its idle wait, up to 4 ms, with the label written. */
+static _Atomic u32 s_sema_want;
+
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    const u32 want = atomic_load(&s_sema_want);
+    if (want && want - ea < size) gcm_walker_wake();
     /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
     if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
         atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
@@ -2998,6 +3005,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         ps3_trace_span(PS3_TR_RSX_SEMA_WAIT, s_tr_sema_t0, ps3_trace_now(), s_sema_offset, v);
                         s_tr_sema_t0 = 0;
                     }
+                    if (m == 0x68u) atomic_store_explicit(&s_sema_want, 0u, memory_order_relaxed);
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
                         /* The RSX has fetched past a RELEASE before its
@@ -3050,7 +3058,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 if (!blk_ms || now - s_acq_t0 < blk_ms) {
                     if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
                     if (!s_tr_sema_t0 && ps3_trace_on()) s_tr_sema_t0 = ps3_trace_now();
-                    sem_blocked = 1; break;
+                    atomic_store(&s_sema_want, la);
+                    /* written since it was read above: nothing would wake the walker for it any more */
+                    if (vm_read32(la) != v) { sem_blocked = 1; break; }
+                    atomic_store(&s_sema_want, 0u);
+                    s_acq_t0 = 0; s_ft_sema_t0 = 0; s_tr_sema_t0 = 0;
+                    continue;
                 }
                 { static int tn; if (PS3_LOG_FIRST(tn, 12))
                     fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)\n",
