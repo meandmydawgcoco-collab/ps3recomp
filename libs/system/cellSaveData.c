@@ -985,8 +985,9 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     if (cbResult.result < 0) {
         printf("[cellSaveData] stat callback returned error %d\n", cbResult.result);
         free(fileList);
-        if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-            return CELL_SAVEDATA_ERROR_NODATA;
+        /* Every negative result comes back as CBRESULT, NODATA included: the
+         * title already knows which one it gave. LittleBigPlanet 1.30 took
+         * NODATA for a broken profile, and told new players it is corrupt. */
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
@@ -1023,8 +1024,9 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     free(fileList);
 
     if (cbResult.result < 0) {
-        if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-            return CELL_SAVEDATA_ERROR_NODATA;
+        /* Every negative result comes back as CBRESULT, NODATA included: the
+         * title already knows which one it gave. LittleBigPlanet 1.30 took
+         * NODATA for a broken profile, and told new players it is corrupt. */
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
@@ -1374,18 +1376,8 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
     /* Full sequence: funcStat, then the funcFile loop that reads the files.
      * Stopping after funcStat (OK_NEXT) left a title with a save on disk
      * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
-     *
-     * flОw first-boot: its funcStat returns ERR_NODATA on a new profile
-     * (isNewData=1). The callback already ran and told the game "no save",
-     * so report AutoLoad as CELL_OK -- an ERROR return leaves the title
-     * parked in MODE_AUTO_LOAD (no app loop, no flips).
-     * Per the SDK the correct return here is CELL_SAVEDATA_ERROR_NODATA,
-     * and a real title handles it; that flОw does not is a bug somewhere in
-     * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
-     * compat return until that is understood -- it was dropped once already
-     * in the fold merge and cost a boot regression. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+     */
+    return savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
 }
 
 s32 cellSaveDataDelete2(u32 container)
@@ -1508,10 +1500,8 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
     int is_new = !dir_has_save(save_path);
 
     (void)is_new;
-    /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
-     * return (it calls this old non-_2 variant). */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+    /* Same as cellSaveDataAutoLoad2 above. */
+    return savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
 }
 
 s32 cellSaveDataDelete(u32 version, const char* dirName,
