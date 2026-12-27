@@ -1948,30 +1948,8 @@ static int gcm_spu_put_kick_on(void)
     return s_spu_put_kick;
 }
 
-/* GCM_SEMA_COUNT_SPU=<hex>,<hex>,...: labels an SPU job sets once a frame and
- * the RSX clears at the start of that frame before it waits for them. A job
- * that is quick, or an RSX that is late, sets the label before the clear, the
- * clear wipes it, and the wait runs out its bound. For these labels the SPU's
- * write itself is remembered: an acquire takes one, whatever the label holds. */
-static u32 s_spu_label[8]; static int s_n_spu_label = -1;
-static atomic_int s_spu_label_set[8];
-static int gcm_spu_label_index(u32 off)
-{
-    if (s_n_spu_label < 0) {
-        int n = 0; const char* e = getenv("GCM_SEMA_COUNT_SPU");
-        while (e && *e && n < 8) { char* x; s_spu_label[n++] = (u32)strtoul(e, &x, 16); e = *x == ',' ? x + 1 : NULL; }
-        s_n_spu_label = n;
-    }
-    for (int i = 0; i < s_n_spu_label; i++) if (s_spu_label[i] == off) return i;
-    return -1;
-}
-
 void gcm_note_spu_put(u32 ea, u32 size)
 {
-    if (size == 4u && ea - GCM_LABEL_GUEST_BASE < 0x1000u) {
-        const int li = gcm_spu_label_index(ea - GCM_LABEL_GUEST_BASE);
-        if (li >= 0 && vm_read32(ea)) atomic_exchange(&s_spu_label_set[li], 1);
-    }
     /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
     if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
         atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
@@ -3038,12 +3016,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                             fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                     }
-                    else if (m == 0x68u && v && gcm_spu_label_index(s_sema_offset) >= 0 &&
-                             atomic_exchange(&s_spu_label_set[gcm_spu_label_index(s_sema_offset)], 0)) {
-                        s_acq_t0 = 0;
-                        if (vm_read32(la) != v) vm_write32(la, v);   /* wiped by a clear that came after it */
-                    }
-                    else if (m == 0x68u && vm_read32(la) == v && !(v && gcm_spu_label_index(s_sema_offset) >= 0)) s_acq_t0 = 0;
+                    else if (m == 0x68u && vm_read32(la) == v) s_acq_t0 = 0;
                     else if (m == 0x68u) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
