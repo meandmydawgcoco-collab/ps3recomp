@@ -1202,6 +1202,25 @@ static int gcm_recycle_chase(void)
                   if (on) fprintf(stderr, "[gcm] ring wrap: the title follows the walker instead of waiting for the tail\n"); }
     return on;
 }
+/* The semaphore acquire being waited on, and since when (0: none). Cleared as soon as
+ * an acquire finds its value: a clock left over from an earlier wait on the same label
+ * made the next one give up at once, and the draws after it read what the SPU job had
+ * not written yet (LittleBigPlanet: one wrong picture about twice a minute). */
+static u32 s_acq_off, s_acq_val;
+static unsigned long long s_acq_t0;
+/* How long the title waits for a walker that makes no progress before it is let
+ * loose on commands the walker has not read. Past that the walker reads new
+ * words in the middle of old ones, and the RSX state stays wrong for the rest of
+ * the run (LittleBigPlanet: a black picture until it was closed). A
+ * walker busy with one long thing -- a first shader build, a slow disk --
+ * comes back; GCM_FIFO_PATIENCE_MS=<ms> gives it longer than the 2 s that keep
+ * a title with a dead walker from hanging. */
+static int gcm_fifo_patience(void)
+{
+    static int ms = -1;
+    if (ms < 0) { const char* e = getenv("GCM_FIFO_PATIENCE_MS"); ms = e && atoi(e) > 0 ? atoi(e) : 2000; }
+    return ms;
+}
 #define GCM_CHASE_GAP 0x1000u      /* kept between the title's end and the walker */
 #define GCM_CHASE_MIN 0x10000u     /* room handed out at a time, at least */
 
@@ -2997,7 +3016,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                             fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                     }
-                    else if (m == 0x68u && vm_read32(la) != v) {
+                    else if (m == 0x68u && vm_read32(la) == v) s_acq_t0 = 0;
+                    else if (m == 0x68u) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
              * ever writes would wedge the drain permanently, and RELEASE on
@@ -3024,11 +3044,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * <ms> on the same acquire it is consumed and said so. inFAMOUS 2
                  * acquires a label its SPU lighting writes each frame: waiting
                  * here is what orders the RSX's sampling after that write. */
-                static u32 b_off, b_val; static unsigned long long b_t0;
                 extern unsigned long long ps3_ms_now(void);
                 const unsigned long long now = ps3_ms_now();
-                if (!b_t0 || b_off != s_sema_offset || b_val != v) { b_off = s_sema_offset; b_val = v; b_t0 = now; }
-                if (!blk_ms || now - b_t0 < blk_ms) {
+                if (!s_acq_t0 || s_acq_off != s_sema_offset || s_acq_val != v) { s_acq_off = s_sema_offset; s_acq_val = v; s_acq_t0 = now; }
+                if (!blk_ms || now - s_acq_t0 < blk_ms) {
                     if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
                     if (!s_tr_sema_t0 && ps3_trace_on()) s_tr_sema_t0 = ps3_trace_now();
                     sem_blocked = 1; break;
@@ -3036,7 +3055,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 { static int tn; if (PS3_LOG_FIRST(tn, 12))
                     fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)\n",
                             s_sema_offset, v, blk_ms, vm_read32(la)); }
-                b_t0 = 0;
+                s_acq_t0 = 0;
                 if (s_tr_sema_t0) {   /* PS3RECOMP_TRACE: the bounded wait ended without the value */
                     ps3_trace_span(PS3_TR_RSX_SEMA_WAIT, s_tr_sema_t0, ps3_trace_now(), s_sema_offset, v);
                     s_tr_sema_t0 = 0;
@@ -3462,12 +3481,12 @@ static void gcm_fifo_next_segment(u32 ctx)
      * segment. Bounded on no progress, like the recycle wait below. */
     int idle = 0;
     u32 last_get = s_fifo_getoff;
-    while (s_fifo_getoff >= io_next && s_fifo_getoff < io_next + s_seg_size && idle < 2000) {
+    while (s_fifo_getoff >= io_next && s_fifo_getoff < io_next + s_seg_size && idle < gcm_fifo_patience()) {
         Sleep(1);
         if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; }
         else idle++;
     }
-    if (idle >= 2000) {
+    if (idle >= gcm_fifo_patience()) {
         static int warned = 0;
         if (PS3_LOG_FIRST(warned, 4))
             printf("[cellGcmSys] fifo segment: walker stalled in the next segment (get=0x%08X)%c",
@@ -3509,7 +3528,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
                 vm_write32(ctx_ea + 0x4, g - GCM_CHASE_GAP);
                 return;
             }
-            if (idle >= 2000) {
+            if (idle >= gcm_fifo_patience()) {
                 static int w; if (PS3_LOG_FIRST(w, 4))
                     printf("[cellGcmSys] fifo chase: walker stalled at 0x%08X (title at 0x%08X)%c", g, current, 10);
                 break;
@@ -3580,7 +3599,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     u32 last_get = s_fifo_getoff;
     s_fifo_recycle_waiting = 1;
     while (io_begin != 0xFFFFFFFFu && s_fifo_back_jumps == back_jumps0 &&
-           idle < 2000 && spins < 60000) {
+           idle < gcm_fifo_patience() && spins < 60000) {
         Sleep(1); spins++;
         if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; }
         else idle++;
