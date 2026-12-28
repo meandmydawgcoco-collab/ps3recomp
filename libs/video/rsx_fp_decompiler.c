@@ -1963,7 +1963,10 @@ int rsx_fp_apply_sample_mask(char* hlsl, u32 capacity, u32 sx, u32 sy, u32 mask)
  * there, else between its last one and the first of the same sample a pixel
  * on. _rsx_pixel is the fetch of a program that puts the two together: glass
  * lies in the first with its cover in A, over the scene in the second; where A
- * is the same in both, and not full, they hold one scene, read across the two. */
+ * is the same in both, and not full, they hold one scene, read across the two.
+ * A lamp behind the glass can have that same A while the two still differ, so
+ * the colours are looked at too: columns going up and down in turns (`two`)
+ * are two pictures, whatever A says. */
 static const char kSampleFetch[] =
     "float4 _rsx_half%u(float2 uv, float at) {\n"
     "    float2 d; rsx_tex[%u].GetDimensions(d.x, d.y);\n"
@@ -1983,9 +1986,14 @@ static const char kSampleFetch[] =
     "    if (d.x < %u.0 * 1.01) return rsx_tex[%u].SampleLevel(rsx_samp[%u], uv, 0.0);\n"
     "    float p = floor((uv.x * %u.0 + 0.0078125) * 0.5);\n"
     "    float4 own = rsx_tex[%u].SampleLevel(rsx_samp[%u], float2((p + at) * 2.0 / %u.0, uv.y), 0.0);\n"
-    "    float a = _rsx_half%u(float2((p * 2.0 + 0.5) / %u.0, uv.y), at).w;\n"
-    "    float b = _rsx_half%u(float2((p * 2.0 + 1.5) / %u.0, uv.y), at).w;\n"
-    "    if (a < 0.99 && max(abs(own.w - a), abs(own.w - b)) < 0.006) return own;\n"
+    "    float4 c[4];\n"
+    "    for (int i = 0; i < 4; i++)\n"
+    "        c[i] = rsx_tex[%u].SampleLevel(rsx_samp[%u], float2((p * 2.0 + (float)i - 0.5) / %u.0, uv.y), 0.0);\n"
+    "    float3 l = c[1].rgb - c[2].rgb, m = l * (c[3].rgb - c[2].rgb), k = l * (c[1].rgb - c[0].rgb);\n"
+    "    float3 e = min(abs(l), abs(c[3].rgb - c[2].rgb)) - abs(c[3].rgb - c[1].rgb);\n"
+    "    float3 f = min(abs(l), abs(c[1].rgb - c[0].rgb)) - abs(c[2].rgb - c[0].rgb);\n"
+    "    bool two = any(m > 0.0 && e > 0.003) || any(k > 0.0 && f > 0.003);\n"
+    "    if (c[1].w < 0.99 && abs(c[1].w - c[2].w) < 0.006 && !two) return own;\n"
     "    return _rsx_half%u(uv, at);\n"
     "}\n";
 
@@ -2033,7 +2041,7 @@ int rsx_fp_apply_sample_columns(char* hlsl, u32 capacity, u32 pixel_w, int maske
         fetches += n;
         const u32 w = pixel_w * 2u;
         h += (size_t)snprintf(helpers + h, sizeof helpers - h, kSampleFetch, u, u, w, u, u, w, u, u, u, u,
-                              u, u, w, u, u, w, u, u, w, u, w, u, w, u);
+                              u, u, w, u, u, w, u, u, w, u, u, w, u);
         if (h >= sizeof helpers) return -1;
     }
     if (!fetches) return 0;

@@ -2613,7 +2613,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             eng_get_texture(u, &t);
             if (!t.enabled || !(t.format & RSX_TEX_FMT_LINEAR) || !t.height) continue;
             if (t.width == pixel_w * 2u && t.height == pixel_h) columns[0] |= 1u << u;
-            else if (t.width * pixel_h == t.height * pixel_w) columns[1] |= 1u << u;
+            /* a glow of 256x128 is the whole screen too: the shape needs to be near only */
+            else if (t.width * pixel_h * 6u >= t.height * pixel_w * 5u &&
+                     t.width * pixel_h * 6u <= t.height * pixel_w * 7u) columns[1] |= 1u << u;
         }
         if (!columns[0]) columns[1] = 0;
     }
