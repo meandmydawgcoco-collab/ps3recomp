@@ -5360,6 +5360,7 @@ static void vk_stores_wait(void)
         vk_bat_retire(i);
     }
 }
+static void vk_bat_release(void);
 static int vk_bat_make(void)
 {
     static int asked = -1;
@@ -5387,7 +5388,8 @@ static int vk_bat_make(void)
             vk_create_host_buffer(&b->sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !b->sb.coherent ||
             pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &b->pool) != VK_SUCCESS) {
             VK_LOG("draw batching: no memory for batches in flight, one at a time\n");
-            return 0;                       /* what was made is freed with the rest */
+            vk_bat_release();               /* give back what was made */
+            return 0;
         }
     }
     VK_LOG("draw batching: %u batches in flight\n", VK_BATCHES - 1u);
