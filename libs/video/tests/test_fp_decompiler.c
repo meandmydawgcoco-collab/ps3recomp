@@ -574,6 +574,7 @@ int main(void)
         check("sample_columns_place", hlsl, "float _rsx_off = input.position.x - ");
         check("sample_columns_fetch", hlsl, "_rsx_pixel0(");
         check("sample_columns_fetch_end", hlsl, ").xy, _rsx_at)");
+        check("sample_columns_two_pictures", hlsl, "< 0.006 && !two) return own;");
         rsx_fp_decompile_buffered_ex(prog + 16, 16, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
         check_true("sample_columns_masked", rsx_fp_apply_sample_columns(hlsl, sizeof hlsl, 1280, 1, 1, 0) == 1);
         check("sample_columns_masked_fetch", hlsl, "_rsx_half0((");
